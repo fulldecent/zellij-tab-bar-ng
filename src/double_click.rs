@@ -267,9 +267,15 @@ impl<A: Copy + PartialEq> ClickTrack<A> {
             let open = self.open.take().unwrap();
             // The first press of a new tab or reveal already moved the server
             // tab, so this same control is the rest of that host pair and runs
-            // once below. A resize stays, because it did not move the tab.
+            // once below. The pair is only the two presses inside the host
+            // window. A later press runs the click that was waiting. A resize
+            // stays, because it did not move the tab.
             let starting_tab = matches!(target, ClickTarget::Tab(_));
+            let within_host = self.prev_press.is_some_and(|press| {
+                now.saturating_duration_since(press.at).as_millis() <= HOST_CLICK_WINDOW_MS
+            });
             let same_navigation = !self.host_reset
+                && within_host
                 && open.suppressed_navigates
                 && open.suppressed_act.is_some()
                 && open.suppressed_act == act
@@ -1084,6 +1090,40 @@ mod tests {
             .filter(|step| matches!(step, Step::Act(1)))
             .count();
         assert_eq!(acts, 1);
+    }
+
+    #[test]
+    fn a_late_third_press_runs_the_held_new_tab() {
+        let t0 = Instant::now();
+        let mut track = ClickTrack::default();
+        // Presses at 0, 20, and 430 ms. The last two are 410 ms apart.
+        assert!(track
+            .press_at(12, ClickTarget::Other, None, Some(1), true, t0)
+            .iter()
+            .any(|step| matches!(step, Step::Act(1))));
+        assert!(track
+            .press_at(
+                12,
+                ClickTarget::Other,
+                None,
+                Some(1),
+                true,
+                t0 + Duration::from_millis(20),
+            )
+            .is_empty());
+        let third = track.press_at(
+            12,
+            ClickTarget::Other,
+            None,
+            Some(1),
+            true,
+            t0 + Duration::from_millis(430),
+        );
+        let acts = third
+            .iter()
+            .filter(|step| matches!(step, Step::Act(1)))
+            .count();
+        assert_eq!(acts, 2);
     }
 
     #[test]
