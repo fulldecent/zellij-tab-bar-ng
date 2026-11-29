@@ -17,7 +17,8 @@
 //! gesture, so the second press cannot rename the replacement. `DoubleClick`
 //! trusts the host for the time window. The two latest presses must still
 //! share a column, and a restarted host count still breaks the pair. A second
-//! press does not drop the tab selection. A second press on a control is held
+//! press does not drop the tab selection, and neither does a later press on
+//! that column after the tab has moved. A second press on a control is held
 //! until `DoubleClick`. If that event does not arrive, the timer runs the
 //! action captured at that press. The gesture stores the tab id, so a later
 //! reorder does not switch or rename whatever tab now sits at the old index.
@@ -246,12 +247,12 @@ impl<A: Copy + PartialEq> ClickTrack<A> {
                 }
             }
             let ran_navigation = open.suppressed_navigates && !drop_held;
+            // A press that does not navigate keeps the tab. That includes a
+            // later press on this column after the tab has moved.
             if ran_navigation || starting_tab || navigates {
                 self.owed = None;
-            } else if open.col != col {
-                if let (ClickTarget::Tab(_), Some(id)) = (open.first, open.tab_id) {
-                    self.owed = Some(id);
-                }
+            } else if let (ClickTarget::Tab(_), Some(id)) = (open.first, open.tab_id) {
+                self.owed = Some(id);
             }
         }
         self.host_reset = false;
@@ -1030,6 +1031,31 @@ mod tests {
         assert_eq!(
             switch_of(&track.timer_at(t0 + Duration::from_millis(700))),
             Some(10)
+        );
+    }
+
+    #[test]
+    fn a_later_press_on_the_same_column_still_selects_the_tab() {
+        let t0 = Instant::now();
+        let mut track = ClickTrack::default();
+        press_tab(&mut track, 4, 2, 20, t0);
+        // The tab moved. This column is empty, past the host window, and still
+        // inside the switch deadline.
+        let steps = poke(
+            &mut track,
+            4,
+            ClickTarget::Empty,
+            None,
+            t0 + Duration::from_millis(425),
+        );
+        assert_eq!(switch_of(&steps), None);
+        assert_eq!(
+            switch_of(&track.timer_at(t0 + Duration::from_millis(450))),
+            None
+        );
+        assert_eq!(
+            switch_of(&track.timer_at(t0 + Duration::from_millis(900))),
+            Some(20)
         );
     }
 
