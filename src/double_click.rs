@@ -332,9 +332,16 @@ impl<A: Copy + PartialEq> ClickTrack<A> {
     }
 
     pub fn double_click(&mut self, target: ClickTarget, tab_id_now: Option<u64>) -> FollowUp {
-        let (held, held_navigates) = match self.open.as_ref() {
-            Some(open) => (open.suppressed_act, open.suppressed_navigates),
-            None => (None, false),
+        let (held, held_navigates, pending_tab) = match self.open.as_ref() {
+            Some(open) => (
+                open.suppressed_act,
+                open.suppressed_navigates,
+                match open.first {
+                    ClickTarget::Tab(_) => open.tab_id,
+                    ClickTarget::Empty | ClickTarget::Other => None,
+                },
+            ),
+            None => (None, false, None),
         };
         self.released = held;
         let paired = self.paired_press();
@@ -349,6 +356,12 @@ impl<A: Copy + PartialEq> ClickTrack<A> {
         };
         if let ClickTarget::Tab(_) = first.target {
             if first.tab_id.is_some() && first.tab_id != tab_id_now {
+                // The tab moved and this cell is empty. Keep its selection.
+                if matches!(target, ClickTarget::Empty) {
+                    if let Some(id) = pending_tab {
+                        return FollowUp::Switch(id);
+                    }
+                }
                 return FollowUp::Nothing;
             }
         }
@@ -756,7 +769,29 @@ mod tests {
         assert!(steps.is_empty(), "{steps:?}");
         assert_eq!(
             track.double_click(ClickTarget::Empty, None),
-            FollowUp::Nothing
+            FollowUp::Switch(20)
+        );
+    }
+
+    #[test]
+    fn an_empty_second_click_keeps_the_moved_tab() {
+        let t0 = Instant::now();
+        let mut track = ClickTrack::default();
+        press_tab(&mut track, 4, 2, 20, t0);
+        let mut ids = BTreeMap::new();
+        ids.insert(1, 20);
+        track.tabs_changed(&ids);
+        assert!(poke(
+            &mut track,
+            4,
+            ClickTarget::Empty,
+            None,
+            t0 + Duration::from_millis(80),
+        )
+        .is_empty());
+        assert_eq!(
+            track.double_click(ClickTarget::Empty, None),
+            FollowUp::Switch(20)
         );
     }
 
