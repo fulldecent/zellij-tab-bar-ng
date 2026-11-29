@@ -12,9 +12,9 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 /// bar 16, unselected base 16, unselected background 245, emphasis 255,
 /// selected base 16, selected background 154, text 255.
 ///
-/// Zellij 0.45 has no `ribbon_hover` field. A hovered inactive tab uses
-/// `ribbon_unselected.emphasis_1` as its fill, which is what the official
-/// `ribbon_hover_style()` uses when the theme sets no hover ribbon.
+/// Hover fill and hover text come from `Styling::ribbon_hover_style()`.
+/// When the theme sets no `ribbon_hover`, that fill is
+/// `ribbon_unselected.emphasis_1` and the text stays `ribbon_unselected.base`.
 #[derive(Clone, Copy, Debug)]
 pub struct Chrome {
     pub bar: Ink,
@@ -22,8 +22,10 @@ pub struct Chrome {
     pub dark: Ink,
     /// `ribbon_unselected.background`. Fill on an inactive tab.
     pub light: Ink,
-    /// `ribbon_unselected.emphasis_1`. Fill on a hovered inactive tab and on `+`.
+    /// `ribbon_hover_style().background`. Fill on a hovered inactive tab and on `+`.
     pub plus_hover: Ink,
+    /// `ribbon_hover_style().base`. Text on a hovered inactive tab.
+    pub hover_text: Ink,
     pub title: Ink,
     /// `ribbon_selected.base`. Text on the active tab.
     pub selected_text: Ink,
@@ -38,6 +40,7 @@ impl Default for Chrome {
             dark: Ink::Bit(16),
             light: Ink::Bit(245),
             plus_hover: Ink::Bit(255),
+            hover_text: Ink::Bit(16),
             title: Ink::Bit(255),
             selected_text: Ink::Bit(16),
             selected_fill: Ink::Bit(154),
@@ -400,12 +403,12 @@ fn ribbon(body: &str, active: bool, action: Option<TabAction>, chrome: &Chrome) 
 }
 
 /// Active fill is `ribbon_selected`. Inactive fill is `ribbon_unselected`.
-/// Hover uses `ribbon_unselected.emphasis_1` and keeps the unselected text.
+/// Hover uses `ribbon_hover_style()` for the text and the fill.
 fn ribbon_inks(selected: bool, hovered: bool, chrome: &Chrome) -> (Ink, Ink) {
     if selected {
         (chrome.selected_text, chrome.selected_fill)
     } else if hovered {
-        (chrome.dark, chrome.plus_hover)
+        (chrome.hover_text, chrome.plus_hover)
     } else {
         (chrome.dark, chrome.light)
     }
@@ -729,6 +732,23 @@ mod tests {
     }
 
     #[test]
+    fn inactive_tab_hover_uses_hover_text() {
+        let chrome = Chrome {
+            dark: Ink::Bit(21),
+            hover_text: Ink::Bit(41),
+            ..Chrome::default()
+        };
+        let tabs = tabs(3, 1);
+        let (_, hits) = render_tabs_themed(&tabs, 80, None, false, &chrome, None);
+        let tab = hits
+            .iter()
+            .find(|hit| hit.action == TabAction::Switch(1))
+            .expect("tab 1");
+        let (line, _) = render_tabs_themed(&tabs, 80, None, false, &chrome, Some(tab.start));
+        assert!(line.contains("38;5;41"));
+    }
+
+    #[test]
     fn active_tab_hover_keeps_the_selected_ink() {
         let tabs = tabs(3, 1);
         let (plain, hits) =
@@ -762,6 +782,7 @@ mod tests {
             dark: Ink::Bit(21),
             light: Ink::Bit(22),
             plus_hover: Ink::Bit(23),
+            hover_text: Ink::Bit(21),
             title: Ink::Bit(255),
             selected_text: Ink::Bit(31),
             selected_fill: Ink::Bit(32),
