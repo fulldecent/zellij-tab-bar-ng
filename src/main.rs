@@ -63,6 +63,11 @@ impl ZellijPlugin for State {
                 true
             }
             Event::TabUpdate(tabs) => {
+                let active = tabs
+                    .iter()
+                    .find(|tab| tab.active)
+                    .map(|tab| tab.tab_id as u64);
+                self.clicks.active_changed(active);
                 let tab_ids = tabs
                     .iter()
                     .map(|tab| ((tab.position + 1) as u32, tab.tab_id as u64))
@@ -226,7 +231,11 @@ impl State {
     fn double_click(&mut self, col: usize) -> bool {
         let target = self.click_target(col);
         let id = self.id_at(target);
-        match self.clicks.double_click(target, id) {
+        let follow = self.clicks.double_click(target, id);
+        if let Some(held) = self.clicks.released_action() {
+            self.run(held);
+        }
+        match follow {
             FollowUp::Rename(id) => self.rename_id(id),
             FollowUp::Switch(id) => self.switch_to_id(id),
             FollowUp::NewTab => {

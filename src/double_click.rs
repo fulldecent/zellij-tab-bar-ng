@@ -19,9 +19,12 @@
 //! share a column, and a restarted host count still breaks the pair. A second
 //! press does not drop the tab selection, and neither does a later press on
 //! that column after the tab has moved. A second press on a control is held
-//! until `DoubleClick`. If that event does not arrive, the timer runs the
-//! action captured at that press. The gesture stores the tab id, so a later
-//! reorder does not switch or rename whatever tab now sits at the old index.
+//! until `DoubleClick`. That event runs the held control, and so does the
+//! timer when the event does not arrive. A new press on empty space does not
+//! replay older navigation, so both of its clicks stay on this server tab. A
+//! later change of the active tab drops the deferred switch and leaves a held
+//! control in place. The gesture stores the tab id, so a later reorder does
+//! not switch or rename whatever tab now sits at the old index.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -151,6 +154,11 @@ pub struct ClickTrack<A> {
     host_reset: bool,
     prev_press: Option<HostPress>,
     last_press: Option<HostPress>,
+    /// Set once a tab update has reported the active tab.
+    saw_active: bool,
+    active: Option<u64>,
+    /// The control held by the pair `double_click` just closed.
+    released: Option<A>,
 }
 
 impl<A: Copy + PartialEq> Default for ClickTrack<A> {
@@ -168,7 +176,30 @@ impl<A: Copy + PartialEq> ClickTrack<A> {
             host_reset: false,
             prev_press: None,
             last_press: None,
+            saw_active: false,
+            active: None,
+            released: None,
         }
+    }
+
+    /// The active tab changed after the gesture started. Drop the deferred
+    /// switch. A held control still runs when its timer or double-click arrives.
+    pub fn active_changed(&mut self, active: Option<u64>) {
+        if self.saw_active && self.active != active {
+            self.owed = None;
+            if let Some(open) = &mut self.open {
+                if matches!(open.first, ClickTarget::Tab(_)) {
+                    open.tab_id = None;
+                }
+            }
+        }
+        self.saw_active = true;
+        self.active = active;
+    }
+
+    /// The control action held for the pair that `double_click` just closed.
+    pub fn released_action(&mut self) -> Option<A> {
+        self.released.take()
     }
 
     pub fn from_configuration(configuration: &BTreeMap<String, String>) -> Self {
@@ -240,7 +271,11 @@ impl<A: Copy + PartialEq> ClickTrack<A> {
             let same_action =
                 open.suppressed_act.is_some() && open.suppressed_act == act && open.col == col;
             let starting_tab = matches!(target, ClickTarget::Tab(_));
-            let drop_held = same_action || (starting_tab && open.suppressed_navigates);
+            // Empty space needs both clicks on this server tab. Replaying a
+            // held switch or new tab would move the second click.
+            let drop_held = same_action
+                || ((starting_tab || matches!(target, ClickTarget::Empty))
+                    && open.suppressed_navigates);
             if let Some(held) = open.suppressed_act {
                 if !drop_held {
                     steps.push(Step::Act(held));
@@ -290,6 +325,8 @@ impl<A: Copy + PartialEq> ClickTrack<A> {
     }
 
     pub fn double_click(&mut self, target: ClickTarget, tab_id_now: Option<u64>) -> FollowUp {
+        let held = self.open.as_ref().and_then(|open| open.suppressed_act);
+        self.released = held;
         let paired = self.paired_press();
         self.open = None;
         let owed = self.owed.take();
@@ -1076,5 +1113,108 @@ mod tests {
             track.double_click(ClickTarget::Tab(2), Some(20)),
             FollowUp::Rename(20)
         );
+    }
+
+    #[test]
+    fn a_double_click_runs_the_held_control() {
+        let t0 = Instant::now();
+        let mut track = ClickTrack::default();
+        assert!(track
+            .press_at(12, ClickTarget::Other, None, Some(7), false, t0)
+            .iter()
+            .any(|step| matches!(step, Step::Act(7))));
+        assert!(track
+            .press_at(
+                12,
+                ClickTarget::Other,
+                None,
+                Some(7),
+                false,
+                t0 + Duration::from_millis(80),
+            )
+            .is_empty());
+        assert_eq!(
+            track.double_click(ClickTarget::Other, None),
+            FollowUp::Nothing
+        );
+        assert_eq!(track.released_action(), Some(7));
+    }
+
+    #[test]
+    fn a_held_new_tab_does_not_run_under_an_empty_press() {
+        let t0 = Instant::now();
+        let mut track = ClickTrack::default();
+        assert!(track
+            .press_at(12, ClickTarget::Other, None, Some(1), true, t0)
+            .iter()
+            .any(|step| matches!(step, Step::Act(1))));
+        assert!(track
+            .press_at(
+                12,
+                ClickTarget::Other,
+                None,
+                Some(1),
+                true,
+                t0 + Duration::from_millis(80),
+            )
+            .is_empty());
+        let onto_empty = track.press_at(
+            30,
+            ClickTarget::Empty,
+            None,
+            None,
+            false,
+            t0 + Duration::from_millis(160),
+        );
+        assert!(onto_empty.iter().all(|step| !matches!(step, Step::Act(1))));
+        assert!(track
+            .press_at(
+                30,
+                ClickTarget::Empty,
+                None,
+                None,
+                false,
+                t0 + Duration::from_millis(240),
+            )
+            .is_empty());
+        assert_eq!(
+            track.double_click(ClickTarget::Empty, None),
+            FollowUp::NewTab
+        );
+    }
+
+    #[test]
+    fn a_keyboard_tab_change_drops_the_deferred_switch() {
+        let t0 = Instant::now();
+        let mut track = ClickTrack::default();
+        track.active_changed(Some(1));
+        press_tab(&mut track, 4, 2, 20, t0);
+        track.active_changed(Some(3));
+        assert!(track.timer_at(t0 + Duration::from_millis(500)).is_empty());
+    }
+
+    #[test]
+    fn a_keyboard_tab_change_keeps_a_held_resize() {
+        let t0 = Instant::now();
+        let mut track = ClickTrack::default();
+        track.active_changed(Some(1));
+        assert!(track
+            .press_at(12, ClickTarget::Other, None, Some(8), false, t0)
+            .iter()
+            .any(|step| matches!(step, Step::Act(8))));
+        assert!(track
+            .press_at(
+                12,
+                ClickTarget::Other,
+                None,
+                Some(8),
+                false,
+                t0 + Duration::from_millis(80),
+            )
+            .is_empty());
+        track.active_changed(Some(3));
+        let steps = track.timer_at(t0 + Duration::from_millis(500));
+        assert!(steps.iter().any(|step| matches!(step, Step::Act(8))));
+        assert_eq!(switch_of(&steps), None);
     }
 }
