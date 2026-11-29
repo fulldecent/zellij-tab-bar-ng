@@ -4,7 +4,7 @@ use zellij_tile::prelude::*;
 
 use plugin::{
     chrome_from, prefix_columns, render_tab_hits, render_tab_line, target_at, Chrome, ClickTarget,
-    DoubleClick, Outcome, TabAction, TabHit, TabSpec, TabState, Zone,
+    ClickTrack, Outcome, Step, TabAction, TabHit, TabSpec, TabState, Zone,
 };
 
 #[derive(Default)]
@@ -17,15 +17,14 @@ struct State {
     chrome: Chrome,
     hover_col: Option<usize>,
     prefix_cols: usize,
-    clicks: DoubleClick,
-    last_click: Option<ClickTarget>,
+    clicks: ClickTrack,
 }
 
 register_plugin!(State);
 
 impl ZellijPlugin for State {
     fn load(&mut self, configuration: BTreeMap<String, String>) {
-        self.clicks = DoubleClick::from_configuration(&configuration);
+        self.clicks = ClickTrack::from_configuration(&configuration);
         request_permission(&[
             PermissionType::ReadApplicationState,
             PermissionType::ChangeApplicationState,
@@ -35,6 +34,7 @@ impl ZellijPlugin for State {
             EventType::ModeUpdate,
             EventType::TabUpdate,
             EventType::Mouse,
+            EventType::Timer,
             EventType::PermissionRequestResult,
         ]);
     }
@@ -95,10 +95,12 @@ impl ZellijPlugin for State {
             // https://github.com/zellij-org/zellij/blob/v0.45.1/zellij-server/src/panes/plugin_pane.rs
             // https://github.com/zellij-org/zellij/blob/v0.45.1/zellij-server/src/tab/mouse_handler.rs
             Event::Mouse(Mouse::LeftClick(_, col)) => {
-                self.last_click = Some(self.click_target(col));
-                self.press(col)
+                let target = self.click_target(col);
+                let steps = self.clicks.press(col, target);
+                self.apply(steps)
             }
             Event::Mouse(Mouse::DoubleClick(_, col)) => self.double_click(col),
+            Event::Timer(secs) => self.on_timer(secs),
             Event::Mouse(Mouse::Hover(_, col)) => {
                 if self.hover_col == Some(col) {
                     false
@@ -126,6 +128,33 @@ impl ZellijPlugin for State {
 }
 
 impl State {
+    fn apply(&mut self, steps: Vec<Step>) -> bool {
+        for step in steps {
+            match step {
+                Step::Act(col) => {
+                    self.press(col);
+                }
+                Step::Switch(index) => self.switch_unless_active(index),
+                Step::Arm(secs) => set_timeout(secs),
+            }
+        }
+        false
+    }
+
+    fn on_timer(&mut self, secs: f64) -> bool {
+        if let Some(index) = self.clicks.timer(secs) {
+            self.switch_unless_active(index);
+        }
+        false
+    }
+
+    fn switch_unless_active(&self, index: u32) {
+        let active = self.tabs.iter().any(|tab| tab.active && tab.index == index);
+        if !active {
+            switch_tab_to(index);
+        }
+    }
+
     fn press(&mut self, col: usize) -> bool {
         let Some(hit) = self
             .hits
@@ -162,8 +191,7 @@ impl State {
 
     fn double_click(&mut self, col: usize) -> bool {
         let target = self.click_target(col);
-        let last = self.last_click.take();
-        match self.clicks.outcome(last, target) {
+        match self.clicks.double_click(target) {
             Outcome::Rename(index) => self.rename_tab(index),
             Outcome::NewTab => {
                 new_tab::<&str>(None, None);
