@@ -103,6 +103,10 @@ impl ZellijPlugin for State {
                 self.apply(steps)
             }
             Event::Mouse(Mouse::DoubleClick(_, col)) => self.double_click(col),
+            Event::Mouse(Mouse::RightClick(_, _)) => {
+                self.clicks.host_reset();
+                false
+            }
             Event::Timer(_) => self.on_timer(),
             Event::Mouse(Mouse::Hover(_, col)) => {
                 if self.hover_col == Some(col) {
@@ -145,10 +149,8 @@ impl State {
     }
 
     fn on_timer(&mut self) -> bool {
-        if let Some(id) = self.clicks.timer() {
-            self.switch_to_id(id);
-        }
-        false
+        let steps = self.clicks.timer();
+        self.apply(steps)
     }
 
     fn switch_unless_active(&self, index: u32) {

@@ -5,14 +5,18 @@
 //! control do neither. `double_click_tab "none"` and `double_click_empty
 //! "none"` turn the two actions off.
 //!
-//! Zellij counts clicks on the server tab (`mouse_click_tracker`, 400 ms,
-//! same screen position). The second press is a `LeftClick` and then, when
-//! the count is 2, a `DoubleClick`. A tab click waits for a local 450 ms
-//! deadline, so both presses stay on that server tab. `Event::Timer` reports
-//! how long the host slept, not the delay that was requested. The second
-//! press on the same column keeps the first target while it is still inside
-//! the 400 ms window. The gesture stores the tab id, so a later reorder does
-//! not switch or rename whatever tab now sits at the old index.
+//! Zellij counts clicks on the server tab (`mouse_click_tracker`, same
+//! button, same screen position, `as_millis() <= 400`). The second press is a
+//! `LeftClick` and then, when the count is 2, a `DoubleClick`. A tab click
+//! waits for a local 450 ms deadline, so both presses stay on that server tab.
+//! `Event::Timer` reports how long the host slept, not the delay that was
+//! requested. The second press on the same column keeps the first target
+//! while that millisecond window is open. A new press does not switch the
+//! previous tab during the window. Closing a tab clears its id and keeps the
+//! gesture, so the second press cannot rename the replacement. A second press
+//! on a control is held until `DoubleClick`. If that event does not arrive,
+//! the timer runs the press. The gesture stores the tab id, so a later
+//! reorder does not switch or rename whatever tab now sits at the old index.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -74,8 +78,8 @@ pub enum Zone {
     Other,
 }
 
-/// Zellij emits `DoubleClick` only when the second press is within 400 ms.
-const HOST_CLICK_WINDOW: Duration = Duration::from_millis(400);
+/// Zellij emits `DoubleClick` when `elapsed.as_millis() <= 400`.
+const HOST_CLICK_WINDOW_MS: u128 = 400;
 /// A single click switches after this. It is past the host window, so a
 /// second press at 400 ms is still a double-click when the timer wakes.
 const SWITCH_DELAY: Duration = Duration::from_millis(450);
@@ -106,11 +110,13 @@ pub enum FollowUp {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct OpenClick {
     first: ClickTarget,
-    /// `Some` when `first` is a tab. Stable across `TabUpdate`.
+    /// `Some` when `first` is a tab that is still open. `None` after it closes.
     tab_id: Option<u64>,
     col: usize,
     started: Instant,
     second_press: bool,
+    /// A control press held back because it might be the second half of a pair.
+    suppressed_act: Option<usize>,
 }
 
 /// First press of the gesture that is still open, and the deadline that closes it.
@@ -118,6 +124,10 @@ struct OpenClick {
 pub struct ClickTrack {
     config: DoubleClick,
     open: Option<OpenClick>,
+    /// A tab switch that must wait until the open gesture can no longer be a pair.
+    owed: Option<u64>,
+    /// A right-click, or any other press the host used to restart its count.
+    host_reset: bool,
 }
 
 impl Default for ClickTrack {
@@ -128,7 +138,12 @@ impl Default for ClickTrack {
 
 impl ClickTrack {
     pub fn new(config: DoubleClick) -> Self {
-        Self { config, open: None }
+        Self {
+            config,
+            open: None,
+            owed: None,
+            host_reset: false,
+        }
     }
 
     pub fn from_configuration(configuration: &BTreeMap<String, String>) -> Self {
@@ -137,6 +152,11 @@ impl ClickTrack {
 
     pub fn press(&mut self, col: usize, target: ClickTarget, tab_id: Option<u64>) -> Vec<Step> {
         self.press_at(col, target, tab_id, Instant::now())
+    }
+
+    /// The host click count restarted. The next left press is a new gesture.
+    pub fn host_reset(&mut self) {
+        self.host_reset = true;
     }
 
     fn press_at(
@@ -148,20 +168,32 @@ impl ClickTrack {
     ) -> Vec<Step> {
         let mut steps = Vec::new();
         if let Some(open) = self.open {
+            let age = now.saturating_duration_since(open.started);
             let second_half = open.col == col
                 && !open.second_press
-                && now.saturating_duration_since(open.started) <= HOST_CLICK_WINDOW;
+                && !self.host_reset
+                && age.as_millis() <= HOST_CLICK_WINDOW_MS;
             if second_half {
-                self.open.as_mut().unwrap().second_press = true;
+                let open = self.open.as_mut().unwrap();
+                open.second_press = true;
+                if matches!(target, ClickTarget::Other) {
+                    open.suppressed_act = Some(col);
+                }
                 return steps;
             }
-            self.open = None;
-            if !open.second_press {
+            let open = self.open.take().unwrap();
+            if let Some(act) = open.suppressed_act {
+                steps.push(Step::Act(act));
+            }
+            if matches!(target, ClickTarget::Tab(_)) {
+                self.owed = None;
+            } else if !open.second_press {
                 if let (ClickTarget::Tab(_), Some(id)) = (open.first, open.tab_id) {
-                    steps.push(Step::Switch(id));
+                    self.owed = Some(id);
                 }
             }
         }
+        self.host_reset = false;
         if matches!(target, ClickTarget::Other) {
             steps.push(Step::Act(col));
         }
@@ -175,6 +207,7 @@ impl ClickTrack {
             col,
             started: now,
             second_press: false,
+            suppressed_act: None,
         });
         steps
     }
@@ -183,6 +216,7 @@ impl ClickTrack {
         let Some(open) = self.open.take() else {
             return FollowUp::Nothing;
         };
+        let owed = self.owed.take();
         if let ClickTarget::Tab(_) = open.first {
             if open.tab_id.is_some() && open.tab_id != tab_id_now {
                 return FollowUp::Nothing;
@@ -199,30 +233,54 @@ impl ClickTrack {
                 Some(id) => FollowUp::Switch(id),
                 None => FollowUp::Nothing,
             },
-            Outcome::Nothing => FollowUp::Nothing,
+            Outcome::Nothing => match owed {
+                Some(id) => FollowUp::Switch(id),
+                None => FollowUp::Nothing,
+            },
         }
     }
 
-    /// Tab id to switch to once this wakeup is at or past the open deadline.
+    /// Steps once this wakeup is at or past the open deadline.
     /// An earlier wakeup belongs to an older `set_timeout` and leaves the gesture open.
-    pub fn timer(&mut self) -> Option<u64> {
+    pub fn timer(&mut self) -> Vec<Step> {
         self.timer_at(Instant::now())
     }
 
-    fn timer_at(&mut self, now: Instant) -> Option<u64> {
-        let open = self.open?;
+    fn timer_at(&mut self, now: Instant) -> Vec<Step> {
+        let Some(open) = self.open else {
+            return Vec::new();
+        };
         if now.saturating_duration_since(open.started) < SWITCH_DELAY {
-            return None;
+            return Vec::new();
         }
-        self.open = None;
+        let open = self.open.take().unwrap();
+        let mut steps = Vec::new();
+        if let Some(col) = open.suppressed_act {
+            steps.push(Step::Act(col));
+        }
         match open.first {
-            ClickTarget::Tab(_) => open.tab_id,
-            ClickTarget::Empty | ClickTarget::Other => None,
+            ClickTarget::Tab(_) => {
+                self.owed = None;
+                if let Some(id) = open.tab_id {
+                    steps.push(Step::Switch(id));
+                }
+            }
+            ClickTarget::Empty | ClickTarget::Other => {
+                if let Some(id) = self.owed.take() {
+                    steps.push(Step::Switch(id));
+                }
+            }
         }
+        steps
     }
 
     /// Keep a pending tab pointed at the same id after tabs move or close.
     pub fn tabs_changed(&mut self, ids: &BTreeMap<u32, u64>) {
+        if let Some(id) = self.owed {
+            if !ids.values().any(|tab_id| *tab_id == id) {
+                self.owed = None;
+            }
+        }
         let Some(open) = &mut self.open else {
             return;
         };
@@ -231,7 +289,7 @@ impl ClickTrack {
         };
         match ids.iter().find(|(_, tab_id)| **tab_id == id) {
             Some((&index, _)) => open.first = ClickTarget::Tab(index),
-            None => self.open = None,
+            None => open.tab_id = None,
         }
     }
 }
@@ -333,15 +391,25 @@ mod tests {
             .any(|step| matches!(step, Step::Arm(secs) if *secs == SWITCH_DELAY_SECS)));
     }
 
+    fn switch_of(steps: &[Step]) -> Option<u64> {
+        steps.iter().find_map(|step| match step {
+            Step::Switch(id) => Some(*id),
+            _ => None,
+        })
+    }
+
     #[test]
     fn a_tab_click_waits_until_the_local_deadline() {
         let t0 = Instant::now();
         let mut track = ClickTrack::default();
         press_tab(&mut track, 4, 2, 20, t0);
         // The host reports elapsed sleep, which is not the requested delay.
-        assert_eq!(track.timer_at(t0 + Duration::from_millis(10)), None);
-        assert_eq!(track.timer_at(t0 + Duration::from_millis(500)), Some(20));
-        assert_eq!(track.timer_at(t0 + Duration::from_millis(900)), None);
+        assert!(track.timer_at(t0 + Duration::from_millis(10)).is_empty());
+        assert_eq!(
+            switch_of(&track.timer_at(t0 + Duration::from_millis(500))),
+            Some(20)
+        );
+        assert!(track.timer_at(t0 + Duration::from_millis(900)).is_empty());
     }
 
     #[test]
@@ -355,9 +423,12 @@ mod tests {
             Some(20),
             t0 + Duration::from_millis(200),
         );
-        assert!(steps.iter().any(|step| matches!(step, Step::Switch(10))));
-        assert_eq!(track.timer_at(t0 + Duration::from_millis(450)), None);
-        assert_eq!(track.timer_at(t0 + Duration::from_millis(650)), Some(20));
+        assert!(steps.iter().all(|step| !matches!(step, Step::Switch(_))));
+        assert!(track.timer_at(t0 + Duration::from_millis(450)).is_empty());
+        assert_eq!(
+            switch_of(&track.timer_at(t0 + Duration::from_millis(650))),
+            Some(20)
+        );
     }
 
     #[test]
@@ -377,7 +448,7 @@ mod tests {
             track.double_click(ClickTarget::Tab(2), Some(20)),
             FollowUp::Rename(20)
         );
-        assert_eq!(track.timer_at(t0 + Duration::from_millis(500)), None);
+        assert!(track.timer_at(t0 + Duration::from_millis(500)).is_empty());
     }
 
     #[test]
@@ -444,7 +515,7 @@ mod tests {
         let mut track = ClickTrack::default();
         press_tab(&mut track, 4, 2, 20, t0);
         track.tabs_changed(&BTreeMap::new());
-        assert_eq!(track.timer_at(t0 + Duration::from_millis(500)), None);
+        assert!(track.timer_at(t0 + Duration::from_millis(500)).is_empty());
         assert_eq!(
             track.double_click(ClickTarget::Tab(2), Some(99)),
             FollowUp::Nothing
@@ -474,5 +545,121 @@ mod tests {
             track.double_click(ClickTarget::Empty, None),
             FollowUp::NewTab
         );
+    }
+
+    #[test]
+    fn a_fractional_millisecond_stays_inside_the_host_window() {
+        let t0 = Instant::now();
+        let mut track = ClickTrack::default();
+        press_tab(&mut track, 4, 2, 20, t0);
+        let steps = track.press_at(
+            4,
+            ClickTarget::Empty,
+            None,
+            t0 + Duration::from_micros(400_500),
+        );
+        assert!(steps.is_empty(), "{steps:?}");
+        assert_eq!(
+            track.double_click(ClickTarget::Empty, None),
+            FollowUp::Nothing
+        );
+    }
+
+    #[test]
+    fn a_then_b_then_b_renames_b_without_switching_to_a() {
+        let t0 = Instant::now();
+        let mut track = ClickTrack::default();
+        press_tab(&mut track, 4, 1, 10, t0);
+        let onto_b = track.press_at(
+            9,
+            ClickTarget::Tab(2),
+            Some(20),
+            t0 + Duration::from_millis(100),
+        );
+        assert!(onto_b.iter().all(|step| !matches!(step, Step::Switch(_))));
+        assert!(track
+            .press_at(
+                9,
+                ClickTarget::Tab(2),
+                Some(20),
+                t0 + Duration::from_millis(200)
+            )
+            .is_empty());
+        assert_eq!(
+            track.double_click(ClickTarget::Tab(2), Some(20)),
+            FollowUp::Rename(20)
+        );
+        assert!(track.timer_at(t0 + Duration::from_millis(700)).is_empty());
+    }
+
+    #[test]
+    fn a_closed_tab_does_not_rename_its_replacement() {
+        let t0 = Instant::now();
+        let mut track = ClickTrack::default();
+        press_tab(&mut track, 4, 2, 20, t0);
+        track.tabs_changed(&BTreeMap::new());
+        assert!(track
+            .press_at(
+                4,
+                ClickTarget::Tab(2),
+                Some(99),
+                t0 + Duration::from_millis(80)
+            )
+            .is_empty());
+        assert_eq!(
+            track.double_click(ClickTarget::Tab(2), Some(99)),
+            FollowUp::Nothing
+        );
+    }
+
+    #[test]
+    fn a_held_control_runs_when_the_host_does_not_double_click() {
+        let t0 = Instant::now();
+        let mut track = ClickTrack::default();
+        track.press_at(12, ClickTarget::Other, None, t0);
+        assert!(track
+            .press_at(12, ClickTarget::Other, None, t0 + Duration::from_millis(80))
+            .is_empty());
+        let steps = track.timer_at(t0 + Duration::from_millis(500));
+        assert!(steps.iter().any(|step| matches!(step, Step::Act(12))));
+    }
+
+    #[test]
+    fn a_right_click_lets_the_next_press_run() {
+        let t0 = Instant::now();
+        let mut track = ClickTrack::default();
+        track.press_at(12, ClickTarget::Other, None, t0);
+        track.host_reset();
+        let steps = track.press_at(12, ClickTarget::Other, None, t0 + Duration::from_millis(80));
+        assert!(steps.iter().any(|step| matches!(step, Step::Act(12))));
+    }
+
+    #[test]
+    fn an_empty_double_click_does_not_switch_the_tab_pressed_first() {
+        let t0 = Instant::now();
+        let mut track = ClickTrack::default();
+        press_tab(&mut track, 4, 1, 10, t0);
+        let onto_empty = track.press_at(
+            20,
+            ClickTarget::Empty,
+            None,
+            t0 + Duration::from_millis(100),
+        );
+        assert!(onto_empty
+            .iter()
+            .all(|step| !matches!(step, Step::Switch(_))));
+        assert!(track
+            .press_at(
+                20,
+                ClickTarget::Empty,
+                None,
+                t0 + Duration::from_millis(200)
+            )
+            .is_empty());
+        assert_eq!(
+            track.double_click(ClickTarget::Empty, None),
+            FollowUp::NewTab
+        );
+        assert!(track.timer_at(t0 + Duration::from_millis(700)).is_empty());
     }
 }
