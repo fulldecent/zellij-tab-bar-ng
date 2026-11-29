@@ -85,6 +85,14 @@ pub struct TabHit {
     pub action: TabAction,
 }
 
+/// A tab ribbon can be renamed. An overflow chip and `+` cannot.
+pub fn click_zone(action: TabAction) -> crate::double_click::Zone {
+    match action {
+        TabAction::Switch(index) => crate::double_click::Zone::Tab(index),
+        TabAction::Reveal(_) | TabAction::NewTab => crate::double_click::Zone::Other,
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct TabSpec {
     /// 1-based index. `switch_tab_to` uses this.
@@ -524,6 +532,10 @@ pub(crate) fn render_tabs_themed(
     (format!("{prefix}{body}{pad_ansi}"), hits)
 }
 
+pub fn prefix_columns(session_name: Option<&str>, hide_session_name: bool, cols: usize) -> usize {
+    session_prefix(session_name, hide_session_name, cols, &Chrome::default()).1
+}
+
 fn session_prefix(
     session_name: Option<&str>,
     hide_session_name: bool,
@@ -818,6 +830,40 @@ mod tests {
         assert!(!clipped.contains("38;5;21"));
         assert!(!clipped.contains("48;5;22"));
         assert!(!clipped.contains("48;5;154"));
+    }
+
+    #[test]
+    fn an_overflow_chip_is_not_a_tab() {
+        use crate::double_click::{target_at, ClickTarget};
+
+        let tabs = tabs(8, 3);
+        for cols in 20..80 {
+            let (line, hits) =
+                render_tabs_themed(&tabs, cols, None, false, &Chrome::default(), None);
+            let text = visible_line(&line);
+            let Some(byte) = text.find('←') else {
+                continue;
+            };
+            let col = col_width(&text[..byte]);
+            let zones: Vec<_> = hits
+                .iter()
+                .map(|hit| (hit.start, hit.end, click_zone(hit.action)))
+                .collect();
+            assert_eq!(target_at(col, 0, &zones), ClickTarget::Other, "{text}");
+            assert!(hits.iter().any(|hit| {
+                matches!(hit.action, TabAction::Reveal(_)) && col >= hit.start && col < hit.end
+            }));
+            let tab = hits
+                .iter()
+                .find(|hit| matches!(hit.action, TabAction::Switch(_)));
+            let tab = tab.expect("the active tab stays");
+            assert!(matches!(
+                click_zone(tab.action),
+                crate::double_click::Zone::Tab(_)
+            ));
+            return;
+        }
+        panic!("no width collapsed a tab into ←");
     }
 
     #[test]
