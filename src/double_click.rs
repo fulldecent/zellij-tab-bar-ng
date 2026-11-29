@@ -325,11 +325,16 @@ impl<A: Copy + PartialEq> ClickTrack<A> {
     }
 
     pub fn double_click(&mut self, target: ClickTarget, tab_id_now: Option<u64>) -> FollowUp {
-        let held = self.open.as_ref().and_then(|open| open.suppressed_act);
+        let (held, held_navigates) = match self.open.as_ref() {
+            Some(open) => (open.suppressed_act, open.suppressed_navigates),
+            None => (None, false),
+        };
         self.released = held;
         let paired = self.paired_press();
         self.open = None;
-        let owed = self.owed.take();
+        // A released new tab or reveal already moved the server tab.
+        // The deferred selection must not switch back.
+        let owed = self.owed.take().filter(|_| !held_navigates);
         self.prev_press = None;
         self.last_press = None;
         let Some(first) = paired else {
@@ -1138,6 +1143,38 @@ mod tests {
             FollowUp::Nothing
         );
         assert_eq!(track.released_action(), Some(7));
+    }
+
+    #[test]
+    fn a_released_new_tab_drops_the_deferred_switch() {
+        let t0 = Instant::now();
+        let mut track = ClickTrack::default();
+        press_tab(&mut track, 4, 1, 10, t0);
+        let onto_empty = track.press_at(
+            20,
+            ClickTarget::Empty,
+            None,
+            None,
+            false,
+            t0 + Duration::from_millis(100),
+        );
+        assert_eq!(switch_of(&onto_empty), None);
+        // A redraw moved + onto that column before the second press.
+        assert!(track
+            .press_at(
+                20,
+                ClickTarget::Other,
+                None,
+                Some(1),
+                true,
+                t0 + Duration::from_millis(180),
+            )
+            .is_empty());
+        assert_eq!(
+            track.double_click(ClickTarget::Other, None),
+            FollowUp::Nothing
+        );
+        assert_eq!(track.released_action(), Some(1));
     }
 
     #[test]
