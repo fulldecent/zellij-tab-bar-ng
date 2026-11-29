@@ -8,7 +8,7 @@ Zellij Tab Bar Next-Generation offers:
 
 * Ribbon tabs, a session placard, and a `+` button
 * Fully responsive across all terminal widths
-* Click a tab to switch to it. Click `+` to open a tab
+* Click a tab to switch to it. Click `+` to open a tab. Double-click a tab to rename it. Double-click empty space to open a tab
 
 ![Ribbon tabs on the default theme: session placard, three tabs, plus button](screenshot.svg)
 
@@ -50,9 +50,9 @@ A [Nerd Font](https://www.nerdfonts.com/) is required for the slants `` (U+E0
    }'
    ```
 
-   Grant `ReadApplicationState` and `ChangeApplicationState` when Zellij asks. Click that row and press `y`.
+   Grant `ReadApplicationState`, `ChangeApplicationState`, and `RunActionsAsUser` when Zellij asks. Click that row and press `y`.
 
-3. Click a tab. Click `+`. Narrow the terminal and watch the hidden tabs become `← +N` and `+N →`.
+3. Click a tab. Click `+`. Double-click a tab to rename it, and double-click empty space to open a tab. Narrow the terminal and watch the hidden tabs become `← +N` and `+N →`.
 
 ## Installation
 
@@ -72,9 +72,9 @@ To upgrade: repeat [Try it out](#try-it-out) > step 1, then start a new session.
 
 ## Usage
 
-The top row keeps the session placard (`Zellij` and the session name) and a `+` button. Tabs that do not fit collapse to `← +N` / `+N →`. A tab that still does not fit shrinks its name with `…`. Click a tab to switch to it. Click `+` to open a tab. Hovering `+` uses the theme hover color.
+The top row keeps the session placard (`Zellij` and the session name) and a `+` button. Tabs that do not fit collapse to `← +N` / `+N →`. A tab that still does not fit shrinks its name with `…`. Click a tab to switch to it. Click `+` to open a tab. Double-click a tab to rename it. Double-click empty space on the row to open a tab. `double_click_tab "none"` turns the rename off. `double_click_empty "none"` turns the new tab off. Any other value, or leaving the key out, keeps the action.
 
-The bar, the session placard, the tab ribbons, and the `+` button come from the session’s existing theme on `ModeUpdate`. An active tab uses the selected ribbon. An inactive tab uses the unselected ribbon. Hovering an inactive tab or `+` uses the unselected emphasis color. There is no color config in this plugin.
+The bar, the session placard, the tab ribbons, and the `+` button come from the session’s existing theme on `ModeUpdate`. An active tab uses the selected ribbon. An inactive tab uses the unselected ribbon. Hover on an inactive tab, or on `+`, uses `ribbon_hover_style()`: the fill is `background` and the text is `base`. When the theme leaves `ribbon_hover` out, the fill stays `ribbon_unselected.emphasis_1` and the text stays `ribbon_unselected.base`. There is no color config in this plugin.
 
 80 columns:
 

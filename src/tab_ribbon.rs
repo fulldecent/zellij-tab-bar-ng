@@ -524,6 +524,10 @@ pub(crate) fn render_tabs_themed(
     (format!("{prefix}{body}{pad_ansi}"), hits)
 }
 
+pub fn prefix_columns(session_name: Option<&str>, hide_session_name: bool, cols: usize) -> usize {
+    session_prefix(session_name, hide_session_name, cols, &Chrome::default()).1
+}
+
 fn session_prefix(
     session_name: Option<&str>,
     hide_session_name: bool,

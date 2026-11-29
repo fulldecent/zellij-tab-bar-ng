@@ -1,27 +1,35 @@
 use std::collections::BTreeMap;
+use zellij_tile::prelude::actions::Action;
 use zellij_tile::prelude::*;
 
 use plugin::{
-    chrome_from, render_tab_hits, render_tab_line, Chrome, TabAction, TabHit, TabSpec, TabState,
+    chrome_from, prefix_columns, render_tab_hits, render_tab_line, target_at, Chrome, ClickTarget,
+    DoubleClick, Outcome, TabAction, TabHit, TabSpec, TabState, Zone,
 };
 
 #[derive(Default)]
 struct State {
     tabs: Vec<TabSpec>,
+    tab_ids: BTreeMap<u32, u64>,
     hits: Vec<TabHit>,
     session_name: Option<String>,
     hide_session_name: bool,
     chrome: Chrome,
     hover_col: Option<usize>,
+    prefix_cols: usize,
+    clicks: DoubleClick,
+    last_click: Option<ClickTarget>,
 }
 
 register_plugin!(State);
 
 impl ZellijPlugin for State {
-    fn load(&mut self, _configuration: BTreeMap<String, String>) {
+    fn load(&mut self, configuration: BTreeMap<String, String>) {
+        self.clicks = DoubleClick::from_configuration(&configuration);
         request_permission(&[
             PermissionType::ReadApplicationState,
             PermissionType::ChangeApplicationState,
+            PermissionType::RunActionsAsUser,
         ]);
         subscribe(&[
             EventType::ModeUpdate,
@@ -48,6 +56,10 @@ impl ZellijPlugin for State {
                 true
             }
             Event::TabUpdate(tabs) => {
+                self.tab_ids = tabs
+                    .iter()
+                    .map(|tab| ((tab.position + 1) as u32, tab.tab_id as u64))
+                    .collect();
                 self.tabs = tabs
                     .into_iter()
                     .map(|tab| TabSpec {
@@ -82,7 +94,11 @@ impl ZellijPlugin for State {
             //
             // https://github.com/zellij-org/zellij/blob/v0.45.1/zellij-server/src/panes/plugin_pane.rs
             // https://github.com/zellij-org/zellij/blob/v0.45.1/zellij-server/src/tab/mouse_handler.rs
-            Event::Mouse(Mouse::LeftClick(_, col)) => self.press(col),
+            Event::Mouse(Mouse::LeftClick(_, col)) => {
+                self.last_click = Some(self.click_target(col));
+                self.press(col)
+            }
+            Event::Mouse(Mouse::DoubleClick(_, col)) => self.double_click(col),
             Event::Mouse(Mouse::Hover(_, col)) => {
                 if self.hover_col == Some(col) {
                     false
@@ -103,6 +119,7 @@ impl ZellijPlugin for State {
             chrome: self.chrome,
             hover_col: self.hover_col,
         };
+        self.prefix_cols = prefix_columns(state.session_name, state.hide_session_name, cols);
         self.hits = render_tab_hits(cols, &state);
         print!("{}", render_tab_line(cols, &state));
     }
@@ -126,5 +143,44 @@ impl State {
             }
         }
         false
+    }
+
+    fn click_target(&self, col: usize) -> ClickTarget {
+        let zones: Vec<_> = self
+            .hits
+            .iter()
+            .map(|hit| {
+                let zone = match hit.action {
+                    TabAction::Switch(index) | TabAction::Reveal(index) => Zone::Tab(index),
+                    TabAction::NewTab => Zone::Other,
+                };
+                (hit.start, hit.end, zone)
+            })
+            .collect();
+        target_at(col, self.prefix_cols, &zones)
+    }
+
+    fn double_click(&mut self, col: usize) -> bool {
+        let target = self.click_target(col);
+        let last = self.last_click.take();
+        match self.clicks.outcome(last, target) {
+            Outcome::Rename(index) => self.rename_tab(index),
+            Outcome::NewTab => {
+                new_tab::<&str>(None, None);
+            }
+            Outcome::Nothing => {}
+        }
+        false
+    }
+
+    fn rename_tab(&self, index: u32) {
+        let Some(&id) = self.tab_ids.get(&index) else {
+            return;
+        };
+        let active = self.tabs.iter().any(|tab| tab.active && tab.index == index);
+        if !active {
+            switch_tab_to(index);
+        }
+        run_action(Action::StartRenameTabByTabId { id }, BTreeMap::new());
     }
 }

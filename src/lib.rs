@@ -1,7 +1,9 @@
+mod double_click;
 mod from_palette;
 mod render;
 mod tab_ribbon;
 
+pub use double_click::{target_at, ClickTarget, DoubleClick, Outcome, Zone};
 pub use from_palette::chrome_from;
 pub use render::{render_tab_hits, render_tab_line, strip_ansi, visible_width, TabState};
-pub use tab_ribbon::{Chrome, TabAction, TabHit, TabSpec};
+pub use tab_ribbon::{prefix_columns, Chrome, TabAction, TabHit, TabSpec};
