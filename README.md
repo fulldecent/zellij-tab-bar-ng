@@ -12,7 +12,7 @@ Zellij Tab Bar Next-Generation offers:
 
 ![Ribbon tabs on the default theme: session placard, three tabs, plus button](screenshot.svg)
 
-This is a [Zellij](https://zellij.dev/) plugin and supports Zellij 0.45 or newer.
+This is a [Zellij](https://zellij.dev/) plugin and supports Zellij 0.46 or newer.
 
 A [Nerd Font](https://www.nerdfonts.com/) is required for the slants `` (U+E0BA) and `` (U+E0BC).
 
