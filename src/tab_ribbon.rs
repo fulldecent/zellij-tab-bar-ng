@@ -426,10 +426,10 @@ fn paint_ribbon(body: &str, selected: bool, hovered: bool, chrome: &Chrome) -> S
 }
 
 fn paint_plus(body: &str, hovered: bool, chrome: &Chrome) -> String {
-    let (_, fill) = ribbon_inks(false, hovered, chrome);
+    let (text_ink, fill) = ribbon_inks(false, hovered, chrome);
     let cap = fill.fg();
     let bar = chrome.bar.bg();
-    let fg = chrome.dark.fg();
+    let fg = text_ink.fg();
     let bg = fill.bg();
     format!(
         "\u{1b}[0m\u{1b}[{cap}m\u{1b}[{bar}m\u{e0ba}\u{1b}[0m\u{1b}[1;{fg}m\u{1b}[{bg}m{body}\u{1b}[0m\u{1b}[{cap}m\u{1b}[{bar}m\u{e0bc}\u{1b}[0m"
@@ -707,6 +707,23 @@ mod tests {
         assert!(line.contains("48;5;255"));
         assert!(line.contains("48;5;245"));
         assert!(line.contains("48;5;154"));
+    }
+
+    #[test]
+    fn plus_hover_uses_hover_text() {
+        let chrome = Chrome {
+            dark: Ink::Bit(21),
+            hover_text: Ink::Bit(41),
+            ..Chrome::default()
+        };
+        let tabs = tabs(3, 1);
+        let (_, hits) = render_tabs_themed(&tabs, 80, None, false, &chrome, None);
+        let plus = hits
+            .iter()
+            .find(|hit| hit.action == TabAction::NewTab)
+            .expect("plus");
+        let (line, _) = render_tabs_themed(&tabs, 80, None, false, &chrome, Some(plus.start));
+        assert!(line.contains("38;5;41"));
     }
 
     #[test]
