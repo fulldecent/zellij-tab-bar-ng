@@ -265,12 +265,18 @@ impl<A: Copy + PartialEq> ClickTrack<A> {
                 return steps;
             }
             let open = self.open.take().unwrap();
-            // A new tab or empty press must not replay older navigation
-            // between its two clicks. Any other press runs the held control
-            // and then itself.
+            // The first press of a new tab or reveal already moved the server
+            // tab, so this same control is the rest of that host pair and runs
+            // once below. A resize stays, because it did not move the tab.
             let starting_tab = matches!(target, ClickTarget::Tab(_));
-            let drop_held =
-                (starting_tab || matches!(target, ClickTarget::Empty)) && open.suppressed_navigates;
+            let same_navigation = !self.host_reset
+                && open.suppressed_navigates
+                && open.suppressed_act.is_some()
+                && open.suppressed_act == act
+                && open.col == col;
+            let drop_held = same_navigation
+                || ((starting_tab || matches!(target, ClickTarget::Empty))
+                    && open.suppressed_navigates);
             if let Some(held) = open.suppressed_act {
                 if !drop_held {
                     steps.push(Step::Act(held));
@@ -864,6 +870,40 @@ mod tests {
     }
 
     #[test]
+    fn a_right_click_keeps_the_pending_new_tab() {
+        let t0 = Instant::now();
+        let mut track = ClickTrack::default();
+        assert!(track
+            .press_at(12, ClickTarget::Other, None, Some(1), true, t0)
+            .iter()
+            .any(|step| matches!(step, Step::Act(1))));
+        assert!(track
+            .press_at(
+                12,
+                ClickTarget::Other,
+                None,
+                Some(1),
+                true,
+                t0 + Duration::from_millis(80),
+            )
+            .is_empty());
+        track.host_reset();
+        let steps = track.press_at(
+            12,
+            ClickTarget::Other,
+            None,
+            Some(1),
+            true,
+            t0 + Duration::from_millis(120),
+        );
+        let acts = steps
+            .iter()
+            .filter(|step| matches!(step, Step::Act(1)))
+            .count();
+        assert_eq!(acts, 2);
+    }
+
+    #[test]
     fn an_empty_double_click_does_not_switch_the_tab_pressed_first() {
         let t0 = Instant::now();
         let mut track = ClickTrack::default();
@@ -1016,7 +1056,7 @@ mod tests {
     }
 
     #[test]
-    fn a_third_press_runs_the_deferred_click_and_itself() {
+    fn a_third_press_on_plus_opens_one_more_tab() {
         let t0 = Instant::now();
         let mut track = ClickTrack::default();
         let first = track.press_at(12, ClickTarget::Other, None, Some(1), true, t0);
@@ -1043,7 +1083,7 @@ mod tests {
             .iter()
             .filter(|step| matches!(step, Step::Act(1)))
             .count();
-        assert_eq!(acts, 2);
+        assert_eq!(acts, 1);
     }
 
     #[test]
