@@ -15,12 +15,12 @@
 //! previous tab during the window. A control that switches or opens a tab
 //! cancels that deferred switch. Closing a tab clears its id and keeps the
 //! gesture, so the second press cannot rename the replacement. `DoubleClick`
-//! counts only when the two latest presses share a column inside that window
-//! and the host count was not restarted between them. A second press on a
-//! control is held until `DoubleClick`. If that event does not arrive, the
-//! timer runs the action captured at that press. The gesture stores the tab
-//! id, so a later reorder does not switch or rename whatever tab now sits at
-//! the old index.
+//! trusts the host for the time window. The two latest presses must still
+//! share a column, and a restarted host count still breaks the pair. A second
+//! press does not drop the tab selection. A second press on a control is held
+//! until `DoubleClick`. If that event does not arrive, the timer runs the
+//! action captured at that press. The gesture stores the tab id, so a later
+//! reorder does not switch or rename whatever tab now sits at the old index.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -152,13 +152,13 @@ pub struct ClickTrack<A> {
     last_press: Option<HostPress>,
 }
 
-impl<A: Copy> Default for ClickTrack<A> {
+impl<A: Copy + PartialEq> Default for ClickTrack<A> {
     fn default() -> Self {
         Self::new(DoubleClick::default())
     }
 }
 
-impl<A: Copy> ClickTrack<A> {
+impl<A: Copy + PartialEq> ClickTrack<A> {
     pub fn new(config: DoubleClick) -> Self {
         Self {
             config,
@@ -233,12 +233,22 @@ impl<A: Copy> ClickTrack<A> {
                 return steps;
             }
             let open = self.open.take().unwrap();
-            if let Some(act) = open.suppressed_act {
-                steps.push(Step::Act(act));
+            // The new press is the other half of a host pair with the held
+            // action, so it runs once below. A new tab press must not replay
+            // older navigation between its two clicks.
+            let same_action =
+                open.suppressed_act.is_some() && open.suppressed_act == act && open.col == col;
+            let starting_tab = matches!(target, ClickTarget::Tab(_));
+            let drop_held = same_action || (starting_tab && open.suppressed_navigates);
+            if let Some(held) = open.suppressed_act {
+                if !drop_held {
+                    steps.push(Step::Act(held));
+                }
             }
-            if open.suppressed_navigates || matches!(target, ClickTarget::Tab(_)) || navigates {
+            let ran_navigation = open.suppressed_navigates && !drop_held;
+            if ran_navigation || starting_tab || navigates {
                 self.owed = None;
-            } else if !open.second_press {
+            } else if open.col != col {
                 if let (ClickTarget::Tab(_), Some(id)) = (open.first, open.tab_id) {
                     self.owed = Some(id);
                 }
@@ -273,9 +283,8 @@ impl<A: Copy> ClickTrack<A> {
         if last.broke || prev.col != last.col {
             return None;
         }
-        if last.at.saturating_duration_since(prev.at).as_millis() > HOST_CLICK_WINDOW_MS {
-            return None;
-        }
+        // The host already decided this was a double-click. Plugin delivery
+        // can make a pair inside 400 ms look later than that.
         Some(prev)
     }
 
@@ -932,5 +941,114 @@ mod tests {
         assert!(steps
             .iter()
             .all(|step| !matches!(step, Step::Act(7) | Step::Act(12))));
+    }
+
+    #[test]
+    fn a_host_pair_on_plus_runs_one_new_tab() {
+        let t0 = Instant::now();
+        let mut track = ClickTrack::default();
+        let first = track.press_at(12, ClickTarget::Other, None, Some(1), true, t0);
+        assert!(first.iter().any(|step| matches!(step, Step::Act(1))));
+        assert!(track
+            .press_at(
+                12,
+                ClickTarget::Other,
+                None,
+                Some(1),
+                true,
+                t0 + Duration::from_millis(80),
+            )
+            .is_empty());
+        let third = track.press_at(
+            12,
+            ClickTarget::Other,
+            None,
+            Some(1),
+            true,
+            t0 + Duration::from_millis(160),
+        );
+        let acts = third
+            .iter()
+            .filter(|step| matches!(step, Step::Act(1)))
+            .count();
+        assert_eq!(acts, 1);
+    }
+
+    #[test]
+    fn a_held_reveal_does_not_run_under_a_new_tab_press() {
+        let t0 = Instant::now();
+        let mut track = ClickTrack::default();
+        assert!(track
+            .press_at(3, ClickTarget::Other, None, Some(5), true, t0)
+            .iter()
+            .any(|step| matches!(step, Step::Act(5))));
+        assert!(track
+            .press_at(
+                3,
+                ClickTarget::Other,
+                None,
+                Some(5),
+                true,
+                t0 + Duration::from_millis(80),
+            )
+            .is_empty());
+        let onto_tab = track.press_at(
+            9,
+            ClickTarget::Tab(2),
+            Some(20),
+            None,
+            false,
+            t0 + Duration::from_millis(160),
+        );
+        assert!(onto_tab
+            .iter()
+            .all(|step| !matches!(step, Step::Act(5) | Step::Switch(_))));
+    }
+
+    #[test]
+    fn an_unconfirmed_second_press_still_selects_the_tab() {
+        let t0 = Instant::now();
+        let mut track = ClickTrack::default();
+        press_tab(&mut track, 4, 1, 10, t0);
+        assert!(poke(
+            &mut track,
+            4,
+            ClickTarget::Tab(1),
+            Some(10),
+            t0 + Duration::from_millis(80),
+        )
+        .is_empty());
+        let onto_placard = track.press_at(
+            1,
+            ClickTarget::Other,
+            None,
+            None,
+            false,
+            t0 + Duration::from_millis(150),
+        );
+        assert_eq!(switch_of(&onto_placard), None);
+        assert_eq!(
+            switch_of(&track.timer_at(t0 + Duration::from_millis(700))),
+            Some(10)
+        );
+    }
+
+    #[test]
+    fn a_delayed_delivery_still_honors_the_host_double_click() {
+        let t0 = Instant::now();
+        let mut track = ClickTrack::default();
+        // The host paired these inside 400 ms. The plugin saw them 420 ms apart.
+        press_tab(&mut track, 4, 2, 20, t0);
+        poke(
+            &mut track,
+            4,
+            ClickTarget::Tab(2),
+            Some(20),
+            t0 + Duration::from_millis(420),
+        );
+        assert_eq!(
+            track.double_click(ClickTarget::Tab(2), Some(20)),
+            FollowUp::Rename(20)
+        );
     }
 }
