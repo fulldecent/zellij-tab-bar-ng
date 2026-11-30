@@ -82,7 +82,22 @@ pub fn drop_target(segments: &[TabSegment], dragged_position: usize, col: usize)
 pub enum ReleaseOutcome {
     Nothing,
     SwitchTo(u32),
-    SwitchWhenSettled(usize),
+    SwitchWhenSettled(PendingSwitch),
+}
+
+/// A switch that must wait until `tab_id` is seen at `target`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingSwitch {
+    pub tab_id: usize,
+    /// 0-based position passed to `MoveTabToPosition`.
+    pub target: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Settle {
+    Wait,
+    Drop,
+    Switch(ReleaseOutcome),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +105,10 @@ pub struct TabDrag {
     pub tab_id: usize,
     pub pending_target: Option<usize>,
     pub awaiting_layout: bool,
+    /// A move was requested. A press that never moves is an ordinary click.
+    moved: bool,
+    /// 0-based position of the latest requested move, until a tab update shows it.
+    goal: Option<usize>,
 }
 
 impl TabDrag {
@@ -98,6 +117,8 @@ impl TabDrag {
             tab_id,
             pending_target: None,
             awaiting_layout: false,
+            moved: false,
+            goal: None,
         }
     }
 
@@ -113,11 +134,13 @@ impl TabDrag {
         let dragged_position = tabs.iter().find(|t| t.tab_id == self.tab_id)?.position;
         let target = drop_target(segments, dragged_position, col)?;
         self.pending_target = Some(target);
+        self.goal = Some(target);
+        self.moved = true;
         Some((self.tab_id as u64, target))
     }
 
     pub fn tabs_updated(&mut self, tabs: &[TabInfo]) {
-        let Some(target) = self.pending_target else {
+        let Some(target) = self.goal.or(self.pending_target) else {
             return;
         };
         let reached = tabs
@@ -127,6 +150,7 @@ impl TabDrag {
             .unwrap_or(true);
         if reached {
             self.pending_target = None;
+            self.goal = None;
             self.awaiting_layout = true;
         }
     }
@@ -147,10 +171,21 @@ impl TabDrag {
     }
 
     pub fn release(&self, tabs: &[TabInfo]) -> ReleaseOutcome {
-        if self.pending_target.is_some() {
-            return ReleaseOutcome::SwitchWhenSettled(self.tab_id);
+        if !self.moved {
+            return ReleaseOutcome::Nothing;
         }
-        switch_outcome(tabs, self.tab_id)
+        let Some(target) = self.goal else {
+            return switch_outcome(tabs, self.tab_id);
+        };
+        let pending = PendingSwitch {
+            tab_id: self.tab_id,
+            target,
+        };
+        match settle_pending(tabs, pending) {
+            Settle::Switch(outcome) => outcome,
+            Settle::Drop => ReleaseOutcome::Nothing,
+            Settle::Wait => ReleaseOutcome::SwitchWhenSettled(pending),
+        }
     }
 }
 
@@ -181,14 +216,26 @@ pub fn is_tab_move_completion(event: &Event) -> bool {
     )
 }
 
-pub fn apply_release(outcome: ReleaseOutcome) -> Option<usize> {
+pub fn apply_release(outcome: ReleaseOutcome) -> Option<PendingSwitch> {
     match outcome {
         ReleaseOutcome::Nothing => None,
         ReleaseOutcome::SwitchTo(position) => {
             switch_tab_to(position);
             None
         }
-        ReleaseOutcome::SwitchWhenSettled(tab_id) => Some(tab_id),
+        ReleaseOutcome::SwitchWhenSettled(pending) => Some(pending),
+    }
+}
+
+/// Switch only once the released tab is at the position the drag requested.
+/// An earlier tab update still has the old index, so it waits.
+pub fn settle_pending(tabs: &[TabInfo], pending: PendingSwitch) -> Settle {
+    match tabs.iter().find(|tab| tab.tab_id == pending.tab_id) {
+        None => Settle::Drop,
+        Some(tab) if tab.position == pending.target => {
+            Settle::Switch(switch_outcome(tabs, pending.tab_id))
+        }
+        Some(_) => Settle::Wait,
     }
 }
 
@@ -317,20 +364,72 @@ mod tests {
     }
 
     #[test]
-    fn releasing_switches_to_the_dragged_tab_unless_it_is_active() {
+    fn releasing_without_a_move_leaves_the_click_alone() {
         let tabs = tabs(&[10, 11, 12], 10);
         assert_eq!(TabDrag::new(10).release(&tabs), ReleaseOutcome::Nothing);
-        assert_eq!(TabDrag::new(12).release(&tabs), ReleaseOutcome::SwitchTo(3));
+        assert_eq!(TabDrag::new(12).release(&tabs), ReleaseOutcome::Nothing);
         assert_eq!(TabDrag::new(99).release(&tabs), ReleaseOutcome::Nothing);
     }
 
     #[test]
-    fn releasing_during_a_move_switches_once_the_move_settles() {
+    fn releasing_after_the_move_lands_switches_unless_the_tab_is_active() {
+        let segments = segments(&[5, 5, 5]);
+        let mut tabs = tabs(&[10, 11, 12], 10);
+        let mut drag = TabDrag::new(12);
+        assert_eq!(drag.hold(&tabs, &segments, 0), Some((12, 0)));
+        for tab in &mut tabs {
+            tab.position = match tab.tab_id {
+                12 => 0,
+                10 => 1,
+                _ => 2,
+            };
+        }
+        drag.tabs_updated(&tabs);
+        assert_eq!(drag.release(&tabs), ReleaseOutcome::SwitchTo(1));
+
+        let mut active = TabDrag::new(10);
+        assert_eq!(active.hold(&tabs, &segments, 12), Some((10, 2)));
+        for tab in &mut tabs {
+            tab.position = match tab.tab_id {
+                10 => 2,
+                12 => 0,
+                _ => 1,
+            };
+            tab.active = tab.tab_id == 10;
+        }
+        active.tabs_updated(&tabs);
+        assert_eq!(active.release(&tabs), ReleaseOutcome::Nothing);
+    }
+
+    #[test]
+    fn releasing_during_a_move_waits_until_the_tab_is_at_the_target() {
         let segments = segments(&[5, 5]);
         let tabs = tabs(&[10, 11], 10);
         let mut drag = TabDrag::new(11);
         drag.hold(&tabs, &segments, 2);
-        assert_eq!(drag.release(&tabs), ReleaseOutcome::SwitchWhenSettled(11));
+        let pending = PendingSwitch {
+            tab_id: 11,
+            target: 0,
+        };
+        assert_eq!(
+            drag.release(&tabs),
+            ReleaseOutcome::SwitchWhenSettled(pending)
+        );
+        assert_eq!(settle_pending(&tabs, pending), Settle::Wait);
+        let mut landed = tabs.clone();
+        landed[0].position = 1;
+        landed[1].position = 0;
+        assert_eq!(
+            settle_pending(&landed, pending),
+            Settle::Switch(ReleaseOutcome::SwitchTo(1))
+        );
+        let gone = TabInfo {
+            position: 0,
+            tab_id: 10,
+            active: true,
+            ..Default::default()
+        };
+        assert_eq!(settle_pending(&[gone], pending), Settle::Drop);
     }
 
     #[test]

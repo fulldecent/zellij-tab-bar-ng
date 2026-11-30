@@ -4,9 +4,9 @@ use zellij_tile::prelude::*;
 
 use plugin::{
     apply_release, chrome_from, click_zone, is_tab_move_completion, prefix_columns,
-    render_tab_hits, render_tab_line, request_tab_move, segments_from_spans, switch_outcome,
-    target_at, Chrome, ClickTarget, ClickTrack, FollowUp, Step, TabAction, TabDrag, TabHit,
-    TabSegment, TabSpec, TabState,
+    render_tab_hits, render_tab_line, request_tab_move, segments_from_spans, settle_pending,
+    target_at, Chrome, ClickTarget, ClickTrack, FollowUp, PendingSwitch, Settle, Step, TabAction,
+    TabDrag, TabHit, TabSegment, TabSpec, TabState,
 };
 
 /// A control action captured at the press, so a later replay does not hit-test again.
@@ -30,7 +30,7 @@ struct State {
     prefix_cols: usize,
     clicks: ClickTrack<Held>,
     drag: Option<TabDrag>,
-    switch_when_settled: Option<usize>,
+    switch_when_settled: Option<PendingSwitch>,
 }
 
 register_plugin!(State);
@@ -73,9 +73,7 @@ impl ZellijPlugin for State {
                 if let Some(drag) = self.drag.as_mut() {
                     drag.tabs_updated(&tabs);
                 }
-                if let Some(tab_id) = self.switch_when_settled.take() {
-                    apply_release(switch_outcome(&tabs, tab_id));
-                }
+                self.consider_pending(&tabs);
                 self.host_tabs = tabs.clone();
                 let active = tabs
                     .iter()
@@ -254,16 +252,15 @@ impl State {
         let hover_changed = self.hover_col != Some(col);
         self.hover_col = Some(col);
         let moved = if let Some(drag) = self.drag.as_mut() {
-            if let Some((tab_id, target)) = drag.hold(&self.host_tabs, &self.segments, col) {
-                request_tab_move(tab_id, target);
-                true
-            } else {
-                false
-            }
+            drag.hold(&self.host_tabs, &self.segments, col)
         } else {
-            false
+            None
         };
-        hover_changed || moved
+        if let Some((tab_id, target)) = moved {
+            request_tab_move(tab_id, target);
+            self.clicks.drop_deferred_switch();
+        }
+        hover_changed || moved.is_some()
     }
 
     fn release(&mut self, col: usize) -> bool {
@@ -278,10 +275,24 @@ impl State {
 
     fn finish_move(&mut self) -> bool {
         let rendered = self.drag.as_mut().is_some_and(|drag| drag.move_completed());
-        if let Some(tab_id) = self.switch_when_settled.take() {
-            apply_release(switch_outcome(&self.host_tabs, tab_id));
-        }
+        let tabs = self.host_tabs.clone();
+        self.consider_pending(&tabs);
         rendered
+    }
+
+    /// Switch only after the released tab is at the position this drag requested.
+    fn consider_pending(&mut self, tabs: &[TabInfo]) {
+        let Some(pending) = self.switch_when_settled else {
+            return;
+        };
+        match settle_pending(tabs, pending) {
+            Settle::Wait => {}
+            Settle::Drop => self.switch_when_settled = None,
+            Settle::Switch(outcome) => {
+                self.switch_when_settled = None;
+                apply_release(outcome);
+            }
+        }
     }
 
     /// Host tab id under a ribbon. An overflow chip is not a drag handle.
