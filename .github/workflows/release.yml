@@ -260,7 +260,7 @@ jobs:
                       and .verificationResult.statement.predicate.references[0].uri == $url)
                   ' >/dev/null
               then
-                gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+                gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --target "$source_sha"
                 rm -rf dist
                 mkdir dist
                 cp -a "$RUNNER_TEMP/draft-assets/." dist/
