@@ -123,9 +123,27 @@ jobs:
           esac
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
+      # A rerun keeps the published files. Signing the fresh build would name
+      # those bytes at a URL that already serves different bytes.
+      - name: Keep the published assets when the release exists
+        id: existing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            rm -rf dist
+            mkdir dist
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
       # actions/attest cannot set downloadLocation on a subject. The script signs
       # the version statement and the latest-manifest reference.
       - name: Attest the version and the latest manifest
+        if: steps.existing.outputs.exists != 'true'
         env:
           TAG: ${{ steps.tag.outputs.tag }}
           VERSION_BUNDLE: ${{ runner.temp }}/version.sigstore.json
@@ -142,6 +160,7 @@ jobs:
       # dist/* was already attested. Write the sidecar after, so it is not a subject.
       # Same basename as the wasm, plus .sigstore.jsonl.
       - name: Write the sidecar
+        if: steps.existing.outputs.exists != 'true'
         env:
           VERSION_BUNDLE: ${{ runner.temp }}/version.sigstore.json
           REFERENCE_BUNDLE: ${{ runner.temp }}/reference.sigstore.json
@@ -168,22 +187,59 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.tag.outputs.tag }}
+          EXISTS: ${{ steps.existing.outputs.exists }}
         run: |
           # One call, files included. A later upload fails once release immutability is on.
-          gh release create "$TAG" dist/* \
-            --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" \
-            --title "$TAG" \
-            --generate-notes \
-            --latest
+          # A second run that signed a fresh build must not store that build after
+          # another run has published the tag.
+          if [ "$EXISTS" = "true" ]; then
+            echo "Release $TAG already exists"
+          elif gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG appeared after this run signed a fresh build" >&2
+            exit 1
+          else
+            gh release create "$TAG" dist/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "$TAG" \
+              --generate-notes \
+              --latest
+          fi
 
-      # Store only after the release exists, so the download URL serves these bytes.
+      # A rerun stores the bundles from the published sidecar. A fresh build is
+      # stored only after this run created the release.
       - name: Store the attestations
         env:
           GH_TOKEN: ${{ github.token }}
+          EXISTS: ${{ steps.existing.outputs.exists }}
           VERSION_BUNDLE: ${{ runner.temp }}/version.sigstore.json
           REFERENCE_BUNDLE: ${{ runner.temp }}/reference.sigstore.json
         run: |
+          if [ "$EXISTS" = "true" ]; then
+            wasm=$(printf '%s\n' dist/*.wasm)
+            sidecar="${wasm}.sigstore.jsonl"
+            extract_bundle() {
+              want="$1"
+              dest="$2"
+              found=false
+              while IFS= read -r line || [ -n "$line" ]; do
+                [ -z "$line" ] && continue
+                payload=$(printf '%s' "$line" | jq -r '.dsseEnvelope.payload // empty')
+                [ -z "$payload" ] && continue
+                ptype=$(printf '%s' "$payload" | base64 -d | jq -r '.predicateType // empty')
+                if [ "$ptype" = "$want" ]; then
+                  printf '%s\n' "$line" > "$dest"
+                  found=true
+                fi
+              done < "$sidecar"
+              if [ "$found" != true ]; then
+                echo "published sidecar is missing $want" >&2
+                return 1
+              fi
+            }
+            extract_bundle "urn:version" "$VERSION_BUNDLE"
+            extract_bundle "https://in-toto.io/attestation/reference/v0.1" "$REFERENCE_BUNDLE"
+          fi
           post_bundle() {
             bundle="$1"
             attempt=1
@@ -199,7 +255,14 @@ jobs:
                 status=$(printf '%s\n' "$output" | sed -n 's/.*HTTP \([0-9][0-9][0-9]\).*/\1/p' | head -n 1)
               fi
               case "$status" in
-                200|201) return 0 ;;
+                200|201|409) return 0 ;;
+                422)
+                  if printf '%s\n' "$output" | grep -Eqi 'already exists|already_exists|duplicate'; then
+                    return 0
+                  fi
+                  echo "attestation upload failed with HTTP $status" >&2
+                  return 1
+                  ;;
                 502|503|504) ;;
                 "")
                   if [ "$rc" -eq 0 ]; then
