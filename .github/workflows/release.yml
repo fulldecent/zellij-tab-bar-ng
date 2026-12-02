@@ -99,6 +99,8 @@ jobs:
     steps:
       - name: Check out this commit
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Download the build
         uses: actions/download-artifact@v8
@@ -132,10 +134,9 @@ jobs:
         run: |
           wasm=$(basename "$(printf '%s\n' dist/*.wasm)")
           export SIDECAR_NAME="${wasm}.sigstore.jsonl"
-          npm install --prefix "$RUNNER_TEMP/attest-deps" --no-save --no-package-lock \
-            @sigstore/sign@3.1.0 \
-            @sigstore/bundle@3.1.0
-          cp .github/scripts/attest-release.mjs "$RUNNER_TEMP/attest-deps/attest-release.mjs"
+          mkdir -p "$RUNNER_TEMP/attest-deps"
+          cp .github/attest/package.json .github/attest/package-lock.json .github/scripts/attest-release.mjs "$RUNNER_TEMP/attest-deps/"
+          (cd "$RUNNER_TEMP/attest-deps" && npm ci --ignore-scripts)
           node "$RUNNER_TEMP/attest-deps/attest-release.mjs" dist
 
       # dist/* was already attested. Write the sidecar after, so it is not a subject.

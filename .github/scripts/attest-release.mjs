@@ -89,6 +89,9 @@ const referenceStatement = {
     references: [
       {
         name: "latest-attestation-manifest",
+        // A ResourceDescriptor needs a uri, a digest, or content. This URL
+        // changes, so the digest stays unset and the uri is the download URL.
+        uri: `${serverUrl}/${repository}/releases/latest/download/${encodeURIComponent(sidecarName)}`,
         downloadLocation: `${serverUrl}/${repository}/releases/latest/download/${encodeURIComponent(sidecarName)}`,
         mediaType: "application/jsonl",
       },
