@@ -90,6 +90,9 @@ jobs:
       needs.build-test.result == 'success' &&
       (needs.propose.outputs.tag_name != '' ||
        (github.event_name == 'workflow_dispatch' && inputs.tag != ''))
+    concurrency:
+      group: release-publish-${{ inputs.tag || needs.propose.outputs.tag_name }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -117,10 +120,10 @@ jobs:
         env:
           TAG: ${{ inputs.tag || needs.propose.outputs.tag_name }}
         run: |
-          case "$TAG" in
-            v*.*.*) ;;
-            *) echo "tag must look like v1.2.3" >&2; exit 1 ;;
-          esac
+          if ! printf '%s\n' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "tag must look like v1.2.3" >&2
+            exit 1
+          fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       # A rerun keeps the published files. Signing the fresh build would name
@@ -131,8 +134,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.tag.outputs.tag }}
         run: |
-          # A published release is kept. A draft is published when its sidecar
-          # verifies, and deleted when it does not, so the fresh build can be published.
+          # A published release is kept. A draft is published only when its
+          # sidecar names this tag. A download or verify failure leaves the draft.
           draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null || true)
           if [ "$draft" = "false" ]; then
             rm -rf dist
@@ -141,27 +144,52 @@ jobs:
             echo "exists=true" >> "$GITHUB_OUTPUT"
           elif [ "$draft" = "true" ]; then
             mkdir -p "$RUNNER_TEMP/draft-assets"
-            wasm=""
-            sidecar=""
-            if gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/draft-assets"; then
-              wasm=$(printf '%s\n' "$RUNNER_TEMP"/draft-assets/*.wasm)
-              sidecar="${wasm}.sigstore.jsonl"
+            if ! gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/draft-assets"; then
+              echo "could not download draft $TAG; leaving the draft in place" >&2
+              exit 1
             fi
-            if [ -n "$wasm" ] && [ -f "$wasm" ] && [ -f "$sidecar" ] \
-              && gh attestation verify "$wasm" -R "$GITHUB_REPOSITORY" --bundle "$sidecar" \
-              && gh attestation verify "$wasm" -R "$GITHUB_REPOSITORY" --bundle "$sidecar" \
-                --predicate-type urn:version \
-              && gh attestation verify "$wasm" -R "$GITHUB_REPOSITORY" --bundle "$sidecar" \
-                --predicate-type https://in-toto.io/attestation/reference/v0.1
-            then
-              gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
-              rm -rf dist
-              mkdir dist
-              cp -a "$RUNNER_TEMP/draft-assets/." dist/
-              echo "exists=true" >> "$GITHUB_OUTPUT"
-            else
-              gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+            wasm=$(printf '%s\n' "$RUNNER_TEMP"/draft-assets/*.wasm)
+            sidecar="${wasm}.sigstore.jsonl"
+            if [ ! -f "$wasm" ] || [ ! -f "$sidecar" ]; then
+              gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes
               echo "exists=false" >> "$GITHUB_OUTPUT"
+            else
+              version_json=$(gh attestation verify "$wasm" -R "$GITHUB_REPOSITORY" --bundle "$sidecar" \
+                --predicate-type urn:version --format json) || {
+                echo "could not verify the draft version statement; leaving the draft in place" >&2
+                exit 1
+              }
+              ref_json=$(gh attestation verify "$wasm" -R "$GITHUB_REPOSITORY" --bundle "$sidecar" \
+                --predicate-type https://in-toto.io/attestation/reference/v0.1 --format json) || {
+                echo "could not verify the draft reference statement; leaving the draft in place" >&2
+                exit 1
+              }
+              base=$(basename "$wasm")
+              origin="${GITHUB_SERVER_URL%/}/${GITHUB_REPOSITORY}"
+              asset_url="${origin}/releases/download/${TAG}/${base}"
+              latest_url="${origin}/releases/latest/download/${base}.sigstore.jsonl"
+              if printf '%s\n' "$version_json" | jq -e --arg version "${TAG#v}" --arg url "$asset_url" --arg name "$base" '
+                    any(.[];
+                      .verificationResult.statement.predicate.version == $version
+                      and any(.verificationResult.statement.subject[];
+                        .name == $name and .downloadLocation == $url))
+                  ' >/dev/null \
+                && printf '%s\n' "$ref_json" | jq -e --arg url "$latest_url" '
+                    any(.[];
+                      .verificationResult.statement.predicate.references[0].name == "latest-attestation-manifest"
+                      and .verificationResult.statement.predicate.references[0].downloadLocation == $url
+                      and .verificationResult.statement.predicate.references[0].uri == $url)
+                  ' >/dev/null
+              then
+                gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+                rm -rf dist
+                mkdir dist
+                cp -a "$RUNNER_TEMP/draft-assets/." dist/
+                echo "exists=true" >> "$GITHUB_OUTPUT"
+              else
+                gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes
+                echo "exists=false" >> "$GITHUB_OUTPUT"
+              fi
             fi
           else
             echo "exists=false" >> "$GITHUB_OUTPUT"
@@ -228,7 +256,7 @@ jobs:
               exit 1
             fi
             if [ "$state" = "true" ]; then
-              gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+              gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes
             fi
             gh release create "$TAG" dist/* \
               --repo "$GITHUB_REPOSITORY" \
