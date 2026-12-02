@@ -17,6 +17,7 @@
 #   gh attestation verify ./com.github.owner.repo.wasm -R OWNER/REPO
 #   gh attestation verify ./com.github.owner.repo.wasm -R OWNER/REPO --bundle ./com.github.owner.repo.wasm.sigstore.jsonl
 #   gh attestation verify ./com.github.owner.repo.wasm -R OWNER/REPO --bundle ./com.github.owner.repo.wasm.sigstore.jsonl --predicate-type urn:version
+#   gh attestation verify ./com.github.owner.repo.wasm -R OWNER/REPO --bundle ./com.github.owner.repo.wasm.sigstore.jsonl --predicate-type https://in-toto.io/attestation/reference/v0.1
 
 name: Release
 
@@ -96,6 +97,9 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      - name: Check out this commit
+        uses: actions/checkout@v7
+
       - name: Download the build
         uses: actions/download-artifact@v8
         with:
@@ -116,26 +120,50 @@ jobs:
             *) echo "tag must look like v1.2.3" >&2; exit 1 ;;
           esac
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
 
-      - name: Attest the version
-        id: version
-        uses: actions/attest@v4
-        with:
-          subject-path: dist/*
-          predicate-type: urn:version
-          predicate: ${{ format('{{"version":"{0}"}}', steps.tag.outputs.version) }}
+      # actions/attest cannot set downloadLocation on a subject. The script signs
+      # the version statement and the latest-manifest reference.
+      - name: Attest the version and the latest manifest
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          VERSION_BUNDLE: ${{ runner.temp }}/version.sigstore.json
+          REFERENCE_BUNDLE: ${{ runner.temp }}/reference.sigstore.json
+          REPO_VISIBILITY: ${{ github.event.repository.visibility }}
+        run: |
+          wasm=$(basename "$(printf '%s\n' dist/*.wasm)")
+          export SIDECAR_NAME="${wasm}.sigstore.jsonl"
+          npm install --prefix "$RUNNER_TEMP/attest-deps" --no-save --no-package-lock \
+            @sigstore/sign@3.1.0 \
+            @sigstore/bundle@3.1.0
+          cp .github/scripts/attest-release.mjs "$RUNNER_TEMP/attest-deps/attest-release.mjs"
+          node "$RUNNER_TEMP/attest-deps/attest-release.mjs" dist
 
       # dist/* was already attested. Write the sidecar after, so it is not a subject.
-      # Same basename as the wasm, plus .sigstore.jsonl (project-template sidecar).
+      # Same basename as the wasm, plus .sigstore.jsonl.
       - name: Write the sidecar
         env:
-          VERSION_BUNDLE: ${{ steps.version.outputs.bundle-path }}
+          VERSION_BUNDLE: ${{ runner.temp }}/version.sigstore.json
+          REFERENCE_BUNDLE: ${{ runner.temp }}/reference.sigstore.json
         run: |
           wasm=$(printf '%s\n' dist/*.wasm)
           sidecar="${wasm}.sigstore.jsonl"
           jq -c . "$RUNNER_TEMP/provenance.sigstore.json" > "$sidecar"
           jq -c . "$VERSION_BUNDLE" >> "$sidecar"
+          jq -c . "$REFERENCE_BUNDLE" >> "$sidecar"
+
+      # The sidecar is the file users download. GitHub's attestations API is the
+      # other way gh attestation verify finds a statement when no bundle is given.
+      - name: Store the attestations
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION_BUNDLE: ${{ runner.temp }}/version.sigstore.json
+          REFERENCE_BUNDLE: ${{ runner.temp }}/reference.sigstore.json
+        run: |
+          for bundle in "$VERSION_BUNDLE" "$REFERENCE_BUNDLE"; do
+            jq -n --slurpfile bundle "$bundle" '{bundle: $bundle[0]}' \
+              | gh api --method POST -H "Accept: application/vnd.github+json" \
+                  "repos/${GITHUB_REPOSITORY}/attestations" --input -
+          done
 
       - name: Check the sidecar
         env:
@@ -146,6 +174,11 @@ jobs:
           gh attestation verify "$wasm" -R "$GITHUB_REPOSITORY" --bundle "$sidecar"
           gh attestation verify "$wasm" -R "$GITHUB_REPOSITORY" --bundle "$sidecar" \
             --predicate-type urn:version
+          gh attestation verify "$wasm" -R "$GITHUB_REPOSITORY" --bundle "$sidecar" \
+            --predicate-type https://in-toto.io/attestation/reference/v0.1
+          gh attestation verify "$wasm" -R "$GITHUB_REPOSITORY" --predicate-type urn:version
+          gh attestation verify "$wasm" -R "$GITHUB_REPOSITORY" \
+            --predicate-type https://in-toto.io/attestation/reference/v0.1
 
       - name: Publish
         env:
