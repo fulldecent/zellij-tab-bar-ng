@@ -136,13 +136,69 @@ jobs:
         run: |
           # A published release is kept. A draft is published only when its
           # sidecar names this tag. A download or verify failure leaves the draft.
-          tag_matches_run() {
-            tagged=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${TAG}" --jq .sha) || {
+          # commits/$TAG answers 422 when the tag is not created yet. The tag
+          # ref answers 404. An interrupted publish can leave a draft in that
+          # state. An annotated tag is peeled to its commit.
+          tag_commit() {
+            meta=$(gh api --include "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" 2>/dev/null || true)
+            status=$(printf '%s\n' "$meta" | tr -d '\r' | awk 'BEGIN{s=""} /^HTTP/{s=$2} END{print s}')
+            if [ "$status" = "404" ]; then
+              return 0
+            fi
+            if [ "$status" != "200" ]; then
               echo "could not resolve tag $TAG; leaving the draft in place" >&2
               exit 1
+            fi
+            body=$(printf '%s\n' "$meta" | tr -d '\r' | awk 'BEGIN{p=0} p{print} $0==""{p=1}')
+            kind=$(printf '%s\n' "$body" | jq -r '.object.type')
+            sha=$(printf '%s\n' "$body" | jq -r '.object.sha')
+            if [ "$kind" = "tag" ]; then
+              sha=$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${sha}" --jq '.object.sha') || {
+                echo "could not resolve tag $TAG; leaving the draft in place" >&2
+                exit 1
+              }
+            fi
+            if [ -z "$sha" ] || [ "$sha" = "null" ]; then
+              echo "could not resolve tag $TAG; leaving the draft in place" >&2
+              exit 1
+            fi
+            printf '%s\n' "$sha"
+          }
+          release_commit() {
+            tagged=$(tag_commit) || exit 1
+            if [ -n "$tagged" ]; then
+              printf '%s\n' "$tagged"
+              return 0
+            fi
+            target=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json targetCommitish --jq .targetCommitish) || {
+              echo "could not read the draft target for $TAG; leaving the draft in place" >&2
+              exit 1
             }
-            if [ "$tagged" != "$GITHUB_SHA" ]; then
-              echo "tag $TAG points at $tagged, not this run ($GITHUB_SHA). Rerun from the tagged commit." >&2
+            if printf '%s\n' "$target" | grep -Eq '^[0-9a-fA-F]{40}$'; then
+              printf '%s\n' "$target"
+              return 0
+            fi
+            sha=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${target}" --jq .sha) || {
+              echo "could not resolve draft target $target; leaving the draft in place" >&2
+              exit 1
+            }
+            printf '%s\n' "$sha"
+          }
+          tag_matches_run() {
+            tagged=$(tag_commit) || exit 1
+            if [ -n "$tagged" ]; then
+              if [ "$tagged" != "$GITHUB_SHA" ]; then
+                echo "tag $TAG points at $tagged, not this run ($GITHUB_SHA). Rerun from the tagged commit." >&2
+                exit 1
+              fi
+              return 0
+            fi
+            target=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json targetCommitish --jq .targetCommitish) || {
+              echo "could not read the draft target for $TAG; leaving the draft in place" >&2
+              exit 1
+            }
+            if [ "$target" != "$GITHUB_SHA" ]; then
+              echo "draft $TAG targets $target, not this run ($GITHUB_SHA). Rerun from that commit." >&2
               exit 1
             fi
           }
@@ -170,8 +226,10 @@ jobs:
               gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes
               echo "exists=false" >> "$GITHUB_OUTPUT"
             else
+              source_sha=$(release_commit) || exit 1
               gh attestation verify "$wasm" -R "$GITHUB_REPOSITORY" --bundle "$sidecar" \
-                --predicate-type https://slsa.dev/provenance/v1 || {
+                --predicate-type https://slsa.dev/provenance/v1 \
+                --source-digest "$source_sha" || {
                 echo "could not verify the draft provenance; leaving the draft in place" >&2
                 exit 1
               }
@@ -270,6 +328,52 @@ jobs:
           # One call, files included. A later upload fails once release immutability is on.
           # A second run that signed a fresh build must not store that build after
           # another run has published the tag.
+          # commits/$TAG answers 422 when the tag is not created yet. The tag
+          # ref answers 404. An interrupted publish can leave a draft in that
+          # state. An annotated tag is peeled to its commit.
+          tag_commit() {
+            meta=$(gh api --include "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" 2>/dev/null || true)
+            status=$(printf '%s\n' "$meta" | tr -d '\r' | awk 'BEGIN{s=""} /^HTTP/{s=$2} END{print s}')
+            if [ "$status" = "404" ]; then
+              return 0
+            fi
+            if [ "$status" != "200" ]; then
+              echo "could not resolve tag $TAG; leaving the draft in place" >&2
+              exit 1
+            fi
+            body=$(printf '%s\n' "$meta" | tr -d '\r' | awk 'BEGIN{p=0} p{print} $0==""{p=1}')
+            kind=$(printf '%s\n' "$body" | jq -r '.object.type')
+            sha=$(printf '%s\n' "$body" | jq -r '.object.sha')
+            if [ "$kind" = "tag" ]; then
+              sha=$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${sha}" --jq '.object.sha') || {
+                echo "could not resolve tag $TAG; leaving the draft in place" >&2
+                exit 1
+              }
+            fi
+            if [ -z "$sha" ] || [ "$sha" = "null" ]; then
+              echo "could not resolve tag $TAG; leaving the draft in place" >&2
+              exit 1
+            fi
+            printf '%s\n' "$sha"
+          }
+          tag_matches_run() {
+            tagged=$(tag_commit) || exit 1
+            if [ -n "$tagged" ]; then
+              if [ "$tagged" != "$GITHUB_SHA" ]; then
+                echo "tag $TAG points at $tagged, not this run ($GITHUB_SHA). Rerun from the tagged commit." >&2
+                exit 1
+              fi
+              return 0
+            fi
+            target=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json targetCommitish --jq .targetCommitish) || {
+              echo "could not read the draft target for $TAG; leaving the draft in place" >&2
+              exit 1
+            }
+            if [ "$target" != "$GITHUB_SHA" ]; then
+              echo "draft $TAG targets $target, not this run ($GITHUB_SHA). Rerun from that commit." >&2
+              exit 1
+            fi
+          }
           if [ "$EXISTS" = "true" ]; then
             echo "Release $TAG already exists"
           else
@@ -279,14 +383,7 @@ jobs:
               exit 1
             fi
             if [ "$state" = "true" ]; then
-              tagged=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${TAG}" --jq .sha) || {
-                echo "could not resolve tag $TAG; leaving the draft in place" >&2
-                exit 1
-              }
-              if [ "$tagged" != "$GITHUB_SHA" ]; then
-                echo "tag $TAG points at $tagged, not this run ($GITHUB_SHA). Rerun from the tagged commit." >&2
-                exit 1
-              fi
+              tag_matches_run
               gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes
             fi
             gh release create "$TAG" dist/* \
@@ -385,30 +482,26 @@ jobs:
           VERSION_BUNDLE: ${{ runner.temp }}/version.sigstore.json
           REFERENCE_BUNDLE: ${{ runner.temp }}/reference.sigstore.json
         run: |
+          # bundle_url bodies are snappy-compressed. This command follows the
+          # after cursor and returns the decoded bundle, inline or from that URL.
           match_stored() {
             predicate="$1"
             local_bundle="$2"
             artifact="$3"
-            digest=$(sha256sum "$artifact" | awk '{print $1}')
             local_payload=$(jq -r '.dsseEnvelope.payload' "$local_bundle")
             local_sigs=$(jq -c '.dsseEnvelope.signatures | map(.sig)' "$local_bundle")
-            page=1
-            while [ "$page" -le 50 ]; do
-              resp=$(gh api --method GET -H "Accept: application/vnd.github+json" \
-                "repos/${GITHUB_REPOSITORY}/attestations/sha256:${digest}?per_page=100&page=${page}")
-              count=$(printf '%s\n' "$resp" | jq --arg payload "$local_payload" --argjson sigs "$local_sigs" '
-                [ .attestations[]?.bundle.dsseEnvelope
-                  | select(.payload == $payload and ((.signatures | map(.sig)) == $sigs))
-                ] | length')
-              if [ "$count" -ge 1 ]; then
-                return 0
-              fi
-              n=$(printf '%s\n' "$resp" | jq '.attestations | length')
-              if [ "${n:-0}" -lt 100 ]; then
-                break
-              fi
-              page=$((page + 1))
-            done
+            verified=$(gh attestation verify "$artifact" -R "$GITHUB_REPOSITORY" \
+              --predicate-type "$predicate" --format json --limit 1000) || {
+              echo "could not load stored $predicate attestations" >&2
+              return 1
+            }
+            if printf '%s\n' "$verified" | jq -e --arg payload "$local_payload" --argjson sigs "$local_sigs" '
+              any(.[];
+                .attestation.bundle.dsseEnvelope.payload == $payload
+                and ((.attestation.bundle.dsseEnvelope.signatures | map(.sig)) == $sigs))
+              ' >/dev/null; then
+              return 0
+            fi
             echo "stored $predicate attestation does not match the local bundle" >&2
             return 1
           }
