@@ -318,14 +318,35 @@ jobs:
             post_bundle "$bundle"
           done
 
+      # Verify by digest can match an older release with the same bytes. Require
+      # the stored bundle's payload and signature to be the local bundle.
       - name: Check the stored attestations
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION_BUNDLE: ${{ runner.temp }}/version.sigstore.json
+          REFERENCE_BUNDLE: ${{ runner.temp }}/reference.sigstore.json
         run: |
+          match_stored() {
+            predicate="$1"
+            local_bundle="$2"
+            artifact="$3"
+            verified=$(gh attestation verify "$artifact" -R "$GITHUB_REPOSITORY" \
+              --predicate-type "$predicate" --format json)
+            count=$(printf '%s\n' "$verified" | jq --slurpfile local "$local_bundle" '
+              [ .[] | .attestation.bundle.dsseEnvelope
+                | select(
+                    .payload == $local[0].dsseEnvelope.payload
+                    and ([.signatures[].sig] == [$local[0].dsseEnvelope.signatures[].sig])
+                  )
+              ] | length')
+            if [ "$count" -lt 1 ]; then
+              echo "stored $predicate attestation does not match the local bundle" >&2
+              return 1
+            fi
+          }
           wasm=$(printf '%s\n' dist/*.wasm)
-          gh attestation verify "$wasm" -R "$GITHUB_REPOSITORY" --predicate-type urn:version
-          gh attestation verify "$wasm" -R "$GITHUB_REPOSITORY" \
-            --predicate-type https://in-toto.io/attestation/reference/v0.1
+          match_stored "urn:version" "$VERSION_BUNDLE" "$wasm"
+          match_stored "https://in-toto.io/attestation/reference/v0.1" "$REFERENCE_BUNDLE" "$wasm"
 
       - name: Mark the release pull request tagged
         if: needs.propose.outputs.pr != ''
