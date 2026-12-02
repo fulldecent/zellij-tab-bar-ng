@@ -131,11 +131,38 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.tag.outputs.tag }}
         run: |
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          # A published release is kept. A draft is published when its sidecar
+          # verifies, and deleted when it does not, so the fresh build can be published.
+          draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null || true)
+          if [ "$draft" = "false" ]; then
             rm -rf dist
             mkdir dist
             gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist
             echo "exists=true" >> "$GITHUB_OUTPUT"
+          elif [ "$draft" = "true" ]; then
+            mkdir -p "$RUNNER_TEMP/draft-assets"
+            wasm=""
+            sidecar=""
+            if gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/draft-assets"; then
+              wasm=$(printf '%s\n' "$RUNNER_TEMP"/draft-assets/*.wasm)
+              sidecar="${wasm}.sigstore.jsonl"
+            fi
+            if [ -n "$wasm" ] && [ -f "$wasm" ] && [ -f "$sidecar" ] \
+              && gh attestation verify "$wasm" -R "$GITHUB_REPOSITORY" --bundle "$sidecar" \
+              && gh attestation verify "$wasm" -R "$GITHUB_REPOSITORY" --bundle "$sidecar" \
+                --predicate-type urn:version \
+              && gh attestation verify "$wasm" -R "$GITHUB_REPOSITORY" --bundle "$sidecar" \
+                --predicate-type https://in-toto.io/attestation/reference/v0.1
+            then
+              gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+              rm -rf dist
+              mkdir dist
+              cp -a "$RUNNER_TEMP/draft-assets/." dist/
+              echo "exists=true" >> "$GITHUB_OUTPUT"
+            else
+              gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+              echo "exists=false" >> "$GITHUB_OUTPUT"
+            fi
           else
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
@@ -194,10 +221,15 @@ jobs:
           # another run has published the tag.
           if [ "$EXISTS" = "true" ]; then
             echo "Release $TAG already exists"
-          elif gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "Release $TAG appeared after this run signed a fresh build" >&2
-            exit 1
           else
+            state=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null || true)
+            if [ "$state" = "false" ]; then
+              echo "Release $TAG appeared after this run signed a fresh build" >&2
+              exit 1
+            fi
+            if [ "$state" = "true" ]; then
+              gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+            fi
             gh release create "$TAG" dist/* \
               --repo "$GITHUB_REPOSITORY" \
               --target "$GITHUB_SHA" \
