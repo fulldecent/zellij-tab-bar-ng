@@ -17,6 +17,7 @@
 #   gh attestation verify ./com.github.owner.repo.wasm -R OWNER/REPO
 #   gh attestation verify ./com.github.owner.repo.wasm -R OWNER/REPO --bundle ./com.github.owner.repo.wasm.sigstore.jsonl
 #   gh attestation verify ./com.github.owner.repo.wasm -R OWNER/REPO --bundle ./com.github.owner.repo.wasm.sigstore.jsonl --predicate-type urn:version
+#   gh attestation verify ./com.github.owner.repo.wasm -R OWNER/REPO --bundle ./com.github.owner.repo.wasm.sigstore.jsonl --predicate-type https://in-toto.io/attestation/reference/v0.1
 
 name: Release
 
@@ -89,6 +90,9 @@ jobs:
       needs.build-test.result == 'success' &&
       (needs.propose.outputs.tag_name != '' ||
        (github.event_name == 'workflow_dispatch' && inputs.tag != ''))
+    concurrency:
+      group: release-publish-${{ inputs.tag || needs.propose.outputs.tag_name }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -96,6 +100,11 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      - name: Check out this commit
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
       - name: Download the build
         uses: actions/download-artifact@v8
         with:
@@ -111,31 +120,192 @@ jobs:
         env:
           TAG: ${{ inputs.tag || needs.propose.outputs.tag_name }}
         run: |
-          case "$TAG" in
-            v*.*.*) ;;
-            *) echo "tag must look like v1.2.3" >&2; exit 1 ;;
-          esac
+          if ! printf '%s\n' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "tag must look like v1.2.3" >&2
+            exit 1
+          fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
 
-      - name: Attest the version
-        id: version
-        uses: actions/attest@v4
-        with:
-          subject-path: dist/*
-          predicate-type: urn:version
-          predicate: ${{ format('{{"version":"{0}"}}', steps.tag.outputs.version) }}
+      # A rerun keeps the published files. Signing the fresh build would name
+      # those bytes at a URL that already serves different bytes.
+      - name: Keep the published assets when the release exists
+        id: existing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          # A published release is kept. A draft is published only when its
+          # sidecar names this tag. A download or verify failure leaves the draft.
+          # commits/$TAG answers 422 when the tag is not created yet. The tag
+          # ref answers 404. An interrupted publish can leave a draft in that
+          # state. An annotated tag is peeled to its commit.
+          tag_commit() {
+            meta=$(gh api --include "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" 2>/dev/null || true)
+            status=$(printf '%s\n' "$meta" | tr -d '\r' | awk 'BEGIN{s=""} /^HTTP/{s=$2} END{print s}')
+            if [ "$status" = "404" ]; then
+              return 0
+            fi
+            if [ "$status" != "200" ]; then
+              echo "could not resolve tag $TAG; leaving the draft in place" >&2
+              exit 1
+            fi
+            body=$(printf '%s\n' "$meta" | tr -d '\r' | awk 'BEGIN{p=0} p{print} $0==""{p=1}')
+            kind=$(printf '%s\n' "$body" | jq -r '.object.type')
+            sha=$(printf '%s\n' "$body" | jq -r '.object.sha')
+            if [ "$kind" = "tag" ]; then
+              sha=$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${sha}" --jq '.object.sha') || {
+                echo "could not resolve tag $TAG; leaving the draft in place" >&2
+                exit 1
+              }
+            fi
+            if [ -z "$sha" ] || [ "$sha" = "null" ]; then
+              echo "could not resolve tag $TAG; leaving the draft in place" >&2
+              exit 1
+            fi
+            printf '%s\n' "$sha"
+          }
+          release_commit() {
+            tagged=$(tag_commit) || exit 1
+            if [ -n "$tagged" ]; then
+              printf '%s\n' "$tagged"
+              return 0
+            fi
+            target=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json targetCommitish --jq .targetCommitish) || {
+              echo "could not read the draft target for $TAG; leaving the draft in place" >&2
+              exit 1
+            }
+            if printf '%s\n' "$target" | grep -Eq '^[0-9a-fA-F]{40}$'; then
+              printf '%s\n' "$target"
+              return 0
+            fi
+            sha=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${target}" --jq .sha) || {
+              echo "could not resolve draft target $target; leaving the draft in place" >&2
+              exit 1
+            }
+            printf '%s\n' "$sha"
+          }
+          tag_matches_run() {
+            tagged=$(tag_commit) || exit 1
+            if [ -n "$tagged" ]; then
+              if [ "$tagged" != "$GITHUB_SHA" ]; then
+                echo "tag $TAG points at $tagged, not this run ($GITHUB_SHA). Rerun from the tagged commit." >&2
+                exit 1
+              fi
+              return 0
+            fi
+            target=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json targetCommitish --jq .targetCommitish) || {
+              echo "could not read the draft target for $TAG; leaving the draft in place" >&2
+              exit 1
+            }
+            if [ "$target" != "$GITHUB_SHA" ]; then
+              echo "draft $TAG targets $target, not this run ($GITHUB_SHA). Rerun from that commit." >&2
+              exit 1
+            fi
+          }
+          draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null || true)
+          if [ "$draft" = "false" ]; then
+            rm -rf dist
+            mkdir dist
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          elif [ "$draft" = "true" ]; then
+            asset_count=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets | length')
+            mkdir -p "$RUNNER_TEMP/draft-assets"
+            if [ "$asset_count" -eq 0 ]; then
+              tag_matches_run
+              gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes
+              echo "exists=false" >> "$GITHUB_OUTPUT"
+            elif ! gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/draft-assets"; then
+              echo "could not download draft $TAG; leaving the draft in place" >&2
+              exit 1
+            else
+            wasm=$(printf '%s\n' "$RUNNER_TEMP"/draft-assets/*.wasm)
+            sidecar="${wasm}.sigstore.jsonl"
+            if [ ! -f "$wasm" ] || [ ! -f "$sidecar" ]; then
+              tag_matches_run
+              gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes
+              echo "exists=false" >> "$GITHUB_OUTPUT"
+            else
+              source_sha=$(release_commit) || exit 1
+              gh attestation verify "$wasm" -R "$GITHUB_REPOSITORY" --bundle "$sidecar" \
+                --predicate-type https://slsa.dev/provenance/v1 \
+                --source-digest "$source_sha" || {
+                echo "could not verify the draft provenance; leaving the draft in place" >&2
+                exit 1
+              }
+              version_json=$(gh attestation verify "$wasm" -R "$GITHUB_REPOSITORY" --bundle "$sidecar" \
+                --predicate-type urn:version --format json) || {
+                echo "could not verify the draft version statement; leaving the draft in place" >&2
+                exit 1
+              }
+              ref_json=$(gh attestation verify "$wasm" -R "$GITHUB_REPOSITORY" --bundle "$sidecar" \
+                --predicate-type https://in-toto.io/attestation/reference/v0.1 --format json) || {
+                echo "could not verify the draft reference statement; leaving the draft in place" >&2
+                exit 1
+              }
+              base=$(basename "$wasm")
+              origin="${GITHUB_SERVER_URL%/}/${GITHUB_REPOSITORY}"
+              prefix="${origin}/releases/download/${TAG}/"
+              latest_url="${origin}/releases/latest/download/${base}.sigstore.jsonl"
+              if printf '%s\n' "$version_json" | jq -e --arg version "${TAG#v}" --arg prefix "$prefix" '
+                    any(.[];
+                      .verificationResult.statement.predicate.version == $version
+                      and all(.verificationResult.statement.subject[];
+                        .downloadLocation == ($prefix + .name)))
+                  ' >/dev/null \
+                && printf '%s\n' "$ref_json" | jq -e --arg url "$latest_url" '
+                    any(.[];
+                      .verificationResult.statement.predicate.references[0].name == "latest-attestation-manifest"
+                      and .verificationResult.statement.predicate.references[0].downloadLocation == $url
+                      and .verificationResult.statement.predicate.references[0].uri == $url)
+                  ' >/dev/null
+              then
+                gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --target "$source_sha"
+                rm -rf dist
+                mkdir dist
+                cp -a "$RUNNER_TEMP/draft-assets/." dist/
+                echo "exists=true" >> "$GITHUB_OUTPUT"
+              else
+                tag_matches_run
+                gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes
+                echo "exists=false" >> "$GITHUB_OUTPUT"
+              fi
+            fi
+            fi
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # actions/attest cannot set downloadLocation on a subject. The script signs
+      # the version statement and the latest-manifest reference.
+      - name: Attest the version and the latest manifest
+        if: steps.existing.outputs.exists != 'true'
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          VERSION_BUNDLE: ${{ runner.temp }}/version.sigstore.json
+          REFERENCE_BUNDLE: ${{ runner.temp }}/reference.sigstore.json
+          REPO_VISIBILITY: ${{ github.event.repository.visibility }}
+        run: |
+          wasm=$(basename "$(printf '%s\n' dist/*.wasm)")
+          export SIDECAR_NAME="${wasm}.sigstore.jsonl"
+          mkdir -p "$RUNNER_TEMP/attest-deps"
+          cp .github/attest/package.json .github/attest/package-lock.json .github/scripts/attest-release.mjs "$RUNNER_TEMP/attest-deps/"
+          (cd "$RUNNER_TEMP/attest-deps" && npm ci --ignore-scripts)
+          node "$RUNNER_TEMP/attest-deps/attest-release.mjs" dist
 
       # dist/* was already attested. Write the sidecar after, so it is not a subject.
-      # Same basename as the wasm, plus .sigstore.jsonl (project-template sidecar).
+      # Same basename as the wasm, plus .sigstore.jsonl.
       - name: Write the sidecar
+        if: steps.existing.outputs.exists != 'true'
         env:
-          VERSION_BUNDLE: ${{ steps.version.outputs.bundle-path }}
+          VERSION_BUNDLE: ${{ runner.temp }}/version.sigstore.json
+          REFERENCE_BUNDLE: ${{ runner.temp }}/reference.sigstore.json
         run: |
           wasm=$(printf '%s\n' dist/*.wasm)
           sidecar="${wasm}.sigstore.jsonl"
           jq -c . "$RUNNER_TEMP/provenance.sigstore.json" > "$sidecar"
           jq -c . "$VERSION_BUNDLE" >> "$sidecar"
+          jq -c . "$REFERENCE_BUNDLE" >> "$sidecar"
 
       - name: Check the sidecar
         env:
@@ -146,19 +316,198 @@ jobs:
           gh attestation verify "$wasm" -R "$GITHUB_REPOSITORY" --bundle "$sidecar"
           gh attestation verify "$wasm" -R "$GITHUB_REPOSITORY" --bundle "$sidecar" \
             --predicate-type urn:version
+          gh attestation verify "$wasm" -R "$GITHUB_REPOSITORY" --bundle "$sidecar" \
+            --predicate-type https://in-toto.io/attestation/reference/v0.1
 
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.tag.outputs.tag }}
+          EXISTS: ${{ steps.existing.outputs.exists }}
         run: |
           # One call, files included. A later upload fails once release immutability is on.
-          gh release create "$TAG" dist/* \
-            --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" \
-            --title "$TAG" \
-            --generate-notes \
-            --latest
+          # A second run that signed a fresh build must not store that build after
+          # another run has published the tag.
+          # commits/$TAG answers 422 when the tag is not created yet. The tag
+          # ref answers 404. An interrupted publish can leave a draft in that
+          # state. An annotated tag is peeled to its commit.
+          tag_commit() {
+            meta=$(gh api --include "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" 2>/dev/null || true)
+            status=$(printf '%s\n' "$meta" | tr -d '\r' | awk 'BEGIN{s=""} /^HTTP/{s=$2} END{print s}')
+            if [ "$status" = "404" ]; then
+              return 0
+            fi
+            if [ "$status" != "200" ]; then
+              echo "could not resolve tag $TAG; leaving the draft in place" >&2
+              exit 1
+            fi
+            body=$(printf '%s\n' "$meta" | tr -d '\r' | awk 'BEGIN{p=0} p{print} $0==""{p=1}')
+            kind=$(printf '%s\n' "$body" | jq -r '.object.type')
+            sha=$(printf '%s\n' "$body" | jq -r '.object.sha')
+            if [ "$kind" = "tag" ]; then
+              sha=$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${sha}" --jq '.object.sha') || {
+                echo "could not resolve tag $TAG; leaving the draft in place" >&2
+                exit 1
+              }
+            fi
+            if [ -z "$sha" ] || [ "$sha" = "null" ]; then
+              echo "could not resolve tag $TAG; leaving the draft in place" >&2
+              exit 1
+            fi
+            printf '%s\n' "$sha"
+          }
+          tag_matches_run() {
+            tagged=$(tag_commit) || exit 1
+            if [ -n "$tagged" ]; then
+              if [ "$tagged" != "$GITHUB_SHA" ]; then
+                echo "tag $TAG points at $tagged, not this run ($GITHUB_SHA). Rerun from the tagged commit." >&2
+                exit 1
+              fi
+              return 0
+            fi
+            target=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json targetCommitish --jq .targetCommitish) || {
+              echo "could not read the draft target for $TAG; leaving the draft in place" >&2
+              exit 1
+            }
+            if [ "$target" != "$GITHUB_SHA" ]; then
+              echo "draft $TAG targets $target, not this run ($GITHUB_SHA). Rerun from that commit." >&2
+              exit 1
+            fi
+          }
+          if [ "$EXISTS" = "true" ]; then
+            echo "Release $TAG already exists"
+          else
+            state=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null || true)
+            if [ "$state" = "false" ]; then
+              echo "Release $TAG appeared after this run signed a fresh build" >&2
+              exit 1
+            fi
+            if [ "$state" = "true" ]; then
+              tag_matches_run
+              gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes
+            fi
+            gh release create "$TAG" dist/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "$TAG" \
+              --generate-notes \
+              --latest
+          fi
+
+      # A rerun stores the bundles from the published sidecar. A fresh build is
+      # stored only after this run created the release.
+      - name: Store the attestations
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXISTS: ${{ steps.existing.outputs.exists }}
+          VERSION_BUNDLE: ${{ runner.temp }}/version.sigstore.json
+          REFERENCE_BUNDLE: ${{ runner.temp }}/reference.sigstore.json
+        run: |
+          if [ "$EXISTS" = "true" ]; then
+            wasm=$(printf '%s\n' dist/*.wasm)
+            sidecar="${wasm}.sigstore.jsonl"
+            extract_bundle() {
+              want="$1"
+              dest="$2"
+              found=false
+              while IFS= read -r line || [ -n "$line" ]; do
+                [ -z "$line" ] && continue
+                payload=$(printf '%s' "$line" | jq -r '.dsseEnvelope.payload // empty')
+                [ -z "$payload" ] && continue
+                ptype=$(printf '%s' "$payload" | base64 -d | jq -r '.predicateType // empty')
+                if [ "$ptype" = "$want" ]; then
+                  printf '%s\n' "$line" > "$dest"
+                  found=true
+                fi
+              done < "$sidecar"
+              if [ "$found" != true ]; then
+                echo "published sidecar is missing $want" >&2
+                return 1
+              fi
+            }
+            extract_bundle "urn:version" "$VERSION_BUNDLE"
+            extract_bundle "https://in-toto.io/attestation/reference/v0.1" "$REFERENCE_BUNDLE"
+          fi
+          post_bundle() {
+            bundle="$1"
+            attempt=1
+            while [ "$attempt" -le 5 ]; do
+              set +e
+              output=$(jq -n --slurpfile bundle "$bundle" '{bundle: $bundle[0]}' \
+                | gh api --method POST -H "Accept: application/vnd.github+json" --include \
+                    "repos/${GITHUB_REPOSITORY}/attestations" --input - 2>&1)
+              rc=$?
+              set -e
+              status=$(printf '%s\n' "$output" | awk '/^HTTP\// { print $2; exit }')
+              if [ -z "$status" ]; then
+                status=$(printf '%s\n' "$output" | sed -n 's/.*HTTP \([0-9][0-9][0-9]\).*/\1/p' | head -n 1)
+              fi
+              case "$status" in
+                200|201|409) return 0 ;;
+                422)
+                  if printf '%s\n' "$output" | grep -Eqi 'already exists|already_exists|duplicate'; then
+                    return 0
+                  fi
+                  echo "attestation upload failed with HTTP $status" >&2
+                  return 1
+                  ;;
+                502|503|504) ;;
+                "")
+                  if [ "$rc" -eq 0 ]; then
+                    return 0
+                  fi
+                  ;;
+                *)
+                  echo "attestation upload failed with HTTP $status" >&2
+                  return 1
+                  ;;
+              esac
+              if [ "$attempt" -eq 5 ]; then
+                echo "attestation upload failed with HTTP ${status:-unknown}" >&2
+                return 1
+              fi
+              sleep "$attempt"
+              attempt=$((attempt + 1))
+            done
+          }
+          for bundle in "$VERSION_BUNDLE" "$REFERENCE_BUNDLE"; do
+            post_bundle "$bundle"
+          done
+
+      # Verify by digest can match an older release with the same bytes. Require
+      # the stored bundle's payload and signature to be the local bundle.
+      - name: Check the stored attestations
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION_BUNDLE: ${{ runner.temp }}/version.sigstore.json
+          REFERENCE_BUNDLE: ${{ runner.temp }}/reference.sigstore.json
+        run: |
+          # bundle_url bodies are snappy-compressed. This command follows the
+          # after cursor and returns the decoded bundle, inline or from that URL.
+          match_stored() {
+            predicate="$1"
+            local_bundle="$2"
+            artifact="$3"
+            local_payload=$(jq -r '.dsseEnvelope.payload' "$local_bundle")
+            local_sigs=$(jq -c '.dsseEnvelope.signatures | map(.sig)' "$local_bundle")
+            verified=$(gh attestation verify "$artifact" -R "$GITHUB_REPOSITORY" \
+              --predicate-type "$predicate" --format json --limit 1000) || {
+              echo "could not load stored $predicate attestations" >&2
+              return 1
+            }
+            if printf '%s\n' "$verified" | jq -e --arg payload "$local_payload" --argjson sigs "$local_sigs" '
+              any(.[];
+                .attestation.bundle.dsseEnvelope.payload == $payload
+                and ((.attestation.bundle.dsseEnvelope.signatures | map(.sig)) == $sigs))
+              ' >/dev/null; then
+              return 0
+            fi
+            echo "stored $predicate attestation does not match the local bundle" >&2
+            return 1
+          }
+          wasm=$(printf '%s\n' dist/*.wasm)
+          match_stored "urn:version" "$VERSION_BUNDLE" "$wasm"
+          match_stored "https://in-toto.io/attestation/reference/v0.1" "$REFERENCE_BUNDLE" "$wasm"
 
       - name: Mark the release pull request tagged
         if: needs.propose.outputs.pr != ''
