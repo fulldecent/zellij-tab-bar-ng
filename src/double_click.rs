@@ -197,6 +197,16 @@ impl<A: Copy + PartialEq> ClickTrack<A> {
         self.active = active;
     }
 
+    /// A drag has taken this press. The deferred switch must not run.
+    pub fn drop_deferred_switch(&mut self) {
+        self.owed = None;
+        if let Some(open) = &mut self.open {
+            if matches!(open.first, ClickTarget::Tab(_)) {
+                open.tab_id = None;
+            }
+        }
+    }
+
     /// The control action held for the pair that `double_click` just closed.
     pub fn released_action(&mut self) -> Option<A> {
         self.released.take()
@@ -587,6 +597,15 @@ mod tests {
             Some(20)
         );
         assert!(track.timer_at(t0 + Duration::from_millis(900)).is_empty());
+    }
+
+    #[test]
+    fn a_drag_drops_the_deferred_tab_switch() {
+        let t0 = Instant::now();
+        let mut track = ClickTrack::default();
+        press_tab(&mut track, 4, 2, 20, t0);
+        track.drop_deferred_switch();
+        assert!(track.timer_at(t0 + Duration::from_millis(500)).is_empty());
     }
 
     #[test]
