@@ -109,6 +109,12 @@ pub struct TabDrag {
     moved: bool,
     /// 0-based position of the latest requested move, until a tab update shows it.
     goal: Option<usize>,
+    /// Position when the latest move was requested. A stale tab update still
+    /// shows this index, so a clamp is accepted only after the tab has left it
+    /// or the host reports the move complete.
+    from_position: Option<usize>,
+    /// The host finished the latest `MoveTabToPosition`.
+    completed: bool,
 }
 
 impl TabDrag {
@@ -119,6 +125,8 @@ impl TabDrag {
             awaiting_layout: false,
             moved: false,
             goal: None,
+            from_position: None,
+            completed: false,
         }
     }
 
@@ -135,6 +143,8 @@ impl TabDrag {
         let target = drop_target(segments, dragged_position, col)?;
         self.pending_target = Some(target);
         self.goal = Some(target);
+        self.from_position = Some(dragged_position);
+        self.completed = false;
         self.moved = true;
         Some((self.tab_id as u64, target))
     }
@@ -143,20 +153,28 @@ impl TabDrag {
         let Some(target) = self.goal.or(self.pending_target) else {
             return;
         };
-        let reached = tabs
-            .iter()
-            .find(|t| t.tab_id == self.tab_id)
-            .map(|t| t.position == target)
-            .unwrap_or(true);
+        let reached = match tabs.iter().find(|t| t.tab_id == self.tab_id) {
+            None => true,
+            Some(tab) => landed(
+                tabs,
+                tab.position,
+                target,
+                self.completed,
+                self.from_position,
+            ),
+        };
         if reached {
             self.pending_target = None;
             self.goal = None;
+            self.from_position = None;
+            self.completed = false;
             self.awaiting_layout = true;
         }
     }
 
     pub fn move_completed(&mut self) -> bool {
-        if self.pending_target.take().is_some() {
+        if self.pending_target.take().is_some() || self.goal.is_some() {
+            self.completed = true;
             self.awaiting_layout = true;
             true
         } else {
@@ -174,9 +192,12 @@ impl TabDrag {
         if !self.moved {
             return ReleaseOutcome::Nothing;
         }
-        let Some(target) = self.goal else {
+        let Some(mut target) = self.goal else {
             return switch_outcome(tabs, self.tab_id);
         };
+        if target >= tabs.len() {
+            target = tabs.len().saturating_sub(1);
+        }
         let pending = PendingSwitch {
             tab_id: self.tab_id,
             target,
@@ -229,10 +250,27 @@ pub fn apply_release(outcome: ReleaseOutcome) -> Option<PendingSwitch> {
 
 /// Switch only once the released tab is at the position the drag requested.
 /// An earlier tab update still has the old index, so it waits.
+fn landed(
+    tabs: &[TabInfo],
+    position: usize,
+    target: usize,
+    completed: bool,
+    from_position: Option<usize>,
+) -> bool {
+    if position == target {
+        return true;
+    }
+    let last = tabs.len().saturating_sub(1);
+    let left_start = from_position != Some(position);
+    // A closed tab can clamp the request to the new last index. Ignore a stale
+    // update that still shows the pre-move position.
+    target >= tabs.len() && position == last && (completed || left_start)
+}
+
 pub fn settle_pending(tabs: &[TabInfo], pending: PendingSwitch) -> Settle {
     match tabs.iter().find(|tab| tab.tab_id == pending.tab_id) {
         None => Settle::Drop,
-        Some(tab) if tab.position == pending.target => {
+        Some(tab) if landed(tabs, tab.position, pending.target, true, None) => {
             Settle::Switch(switch_outcome(tabs, pending.tab_id))
         }
         Some(_) => Settle::Wait,
@@ -430,6 +468,46 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(settle_pending(&[gone], pending), Settle::Drop);
+    }
+
+    #[test]
+    fn a_clamped_move_settles_on_the_last_remaining_tab() {
+        let segments = segments(&[5, 5, 5]);
+        let mut tabs = tabs(&[10, 11, 12], 10);
+        let mut drag = TabDrag::new(11);
+        assert_eq!(drag.hold(&tabs, &segments, 14), Some((11, 2)));
+        // Tab 12 closed while the move to the old last index was in flight.
+        tabs.pop();
+        drag.tabs_updated(&tabs);
+        assert_eq!(drag.goal, Some(2));
+        assert!(drag.move_completed());
+        drag.tabs_updated(&tabs);
+        assert_eq!(drag.goal, None);
+        assert_eq!(drag.release(&tabs), ReleaseOutcome::SwitchTo(2));
+
+        let pending = PendingSwitch {
+            tab_id: 11,
+            target: 2,
+        };
+        assert_eq!(
+            settle_pending(&tabs, pending),
+            Settle::Switch(ReleaseOutcome::SwitchTo(2))
+        );
+        let stale = vec![
+            TabInfo {
+                position: 1,
+                tab_id: 10,
+                active: true,
+                ..Default::default()
+            },
+            TabInfo {
+                position: 0,
+                tab_id: 11,
+                active: false,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(settle_pending(&stale, pending), Settle::Wait);
     }
 
     #[test]
