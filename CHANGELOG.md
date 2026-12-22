@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.1.0](https://github.com/fulldecent/zellij-tab-bar-ng/compare/v1.0.0...v1.1.0) (2026-12-22)
+
+
+### Features
+
+* drag tabs and dim a nested session ([cf644ff](https://github.com/fulldecent/zellij-tab-bar-ng/commit/cf644ffab2e44804e1708a4dd471dda0f59a2454))
+* drag tabs and dim a nested session ([e7d2957](https://github.com/fulldecent/zellij-tab-bar-ng/commit/e7d2957484c2583b2c8e7327f2087af66311c0c4))
+
+
+### Bug Fixes
+
+* dim a nested session with unselected italic ribbons ([08f9bd9](https://github.com/fulldecent/zellij-tab-bar-ng/commit/08f9bd94a68156d2f6d139c477739719a6ca6d43))
+* keep nested-session italic after SGR resets ([5264417](https://github.com/fulldecent/zellij-tab-bar-ng/commit/5264417e1ba88d6d63f54dafb5d85711918f91cf))
+* settle a clamped drag after a tab closes ([267da9b](https://github.com/fulldecent/zellij-tab-bar-ng/commit/267da9b0ffce1de83fb56eee7becacd34ec0b2e2))
+* settle a drag after a later navigation or clamped move ([798ca1a](https://github.com/fulldecent/zellij-tab-bar-ng/commit/798ca1abcb8172595c5100d40098352069bfc449))
+
 ## [1.0.0](https://github.com/fulldecent/zellij-tab-bar-ng/compare/v0.2.1...v1.0.0) (2026-12-02)
 
 
