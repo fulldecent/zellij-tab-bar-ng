@@ -76,12 +76,20 @@ impl ZellijPlugin for State {
                 if let Some(drag) = self.drag.as_mut() {
                     drag.tabs_updated(&tabs);
                 }
-                self.consider_pending(&tabs);
-                self.host_tabs = tabs.clone();
                 let active = tabs
                     .iter()
                     .find(|tab| tab.active)
                     .map(|tab| tab.tab_id as u64);
+                let previous = self
+                    .host_tabs
+                    .iter()
+                    .find(|tab| tab.active)
+                    .map(|tab| tab.tab_id as u64);
+                if previous != active {
+                    self.switch_when_settled = None;
+                }
+                self.consider_pending(&tabs);
+                self.host_tabs = tabs.clone();
                 self.clicks.active_changed(active);
                 let tab_ids = tabs
                     .iter()
@@ -243,6 +251,9 @@ impl State {
     }
 
     fn left_click(&mut self, col: usize) -> bool {
+        if self.hit_navigates(col) {
+            self.switch_when_settled = None;
+        }
         self.drag = self.switch_tab_at(col).map(TabDrag::new);
         let target = self.click_target(col);
         let id = self.id_at(target);
@@ -280,6 +291,13 @@ impl State {
     fn finish_move(&mut self) -> bool {
         let rendered = self.drag.as_mut().is_some_and(|drag| drag.move_completed());
         let tabs = self.host_tabs.clone();
+        if let Some(pending) = self.switch_when_settled {
+            if tabs.iter().any(|tab| tab.tab_id == pending.tab_id) {
+                self.switch_when_settled = None;
+                apply_release(plugin::switch_outcome(&tabs, pending.tab_id));
+                return true;
+            }
+        }
         self.consider_pending(&tabs);
         rendered
     }
