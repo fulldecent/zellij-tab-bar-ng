@@ -3,7 +3,7 @@
 //! `← +N` / `+N →`. The line is never wider than the screen, down to 1 column.
 //!
 //! Column counts use [`unicode_width`](https://docs.rs/unicode-width), the same
-//! measure as Zellij's `default-plugins/tab-bar` at v0.45.1.
+//! measure as Zellij's `default-plugins/bars` tab bar at v0.46.1.
 
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -312,7 +312,7 @@ const PLUS_WIDTH: usize = 5;
 
 fn plus_button(chrome: &Chrome, hovered: bool) -> Piece {
     let body = " + ";
-    let ansi = paint_plus(body, hovered, chrome);
+    let ansi = paint_plus(body, hovered, false, chrome);
     Piece {
         width: 2 + col_width(body),
         ansi,
@@ -353,7 +353,7 @@ fn clip_ansi_piece(piece: &Piece, max_width: usize, chrome: &Chrome) -> Piece {
     let clipped = truncate_cols(&visible, max_width);
     Piece {
         width: col_width(&clipped),
-        ansi: paint_flat(&clipped, piece.selected, false, chrome),
+        ansi: paint_flat(&clipped, piece.selected, false, false, chrome),
         action: piece.action,
         body: clipped,
         selected: piece.selected,
@@ -402,7 +402,7 @@ fn shrink_named(tab: &TabSpec, max_width: usize, chrome: &Chrome) -> Piece {
 fn ribbon(body: &str, active: bool, action: Option<TabAction>, chrome: &Chrome) -> Piece {
     Piece {
         width: 2 + col_width(body),
-        ansi: paint_ribbon(body, active, false, chrome),
+        ansi: paint_ribbon(body, active, false, false, chrome),
         action,
         body: body.to_string(),
         selected: active,
@@ -412,8 +412,11 @@ fn ribbon(body: &str, active: bool, action: Option<TabAction>, chrome: &Chrome) 
 
 /// Active fill is `ribbon_selected`. Inactive fill is `ribbon_unselected`.
 /// Hover uses `ribbon_hover_style()` for the text and the fill.
-fn ribbon_inks(selected: bool, hovered: bool, chrome: &Chrome) -> (Ink, Ink) {
-    if selected {
+/// A nested or ascended session paints every ribbon unselected and italic.
+fn ribbon_inks(selected: bool, hovered: bool, dimmed: bool, chrome: &Chrome) -> (Ink, Ink) {
+    if dimmed {
+        (chrome.dark, chrome.light)
+    } else if selected {
         (chrome.selected_text, chrome.selected_fill)
     } else if hovered {
         (chrome.hover_text, chrome.plus_hover)
@@ -422,35 +425,64 @@ fn ribbon_inks(selected: bool, hovered: bool, chrome: &Chrome) -> (Ink, Ink) {
     }
 }
 
-fn paint_ribbon(body: &str, selected: bool, hovered: bool, chrome: &Chrome) -> String {
-    let (text, fill) = ribbon_inks(selected, hovered, chrome);
+fn paint_ribbon(
+    body: &str,
+    selected: bool,
+    hovered: bool,
+    dimmed: bool,
+    chrome: &Chrome,
+) -> String {
+    let (text, fill) = ribbon_inks(selected, hovered, dimmed, chrome);
     let cap = fill.fg();
     let bar = chrome.bar.bg();
     let fg = text.fg();
     let bg = fill.bg();
+    let body_sgr = if dimmed { format!("3;{fg}") } else { fg };
     format!(
-        "\u{1b}[0m\u{1b}[{cap}m\u{1b}[{bar}m\u{e0ba}\u{1b}[0m\u{1b}[{fg}m\u{1b}[{bg}m{body}\u{1b}[0m\u{1b}[{cap}m\u{1b}[{bar}m\u{e0bc}\u{1b}[0m"
+        "\u{1b}[0m\u{1b}[{cap}m\u{1b}[{bar}m\u{e0ba}\u{1b}[0m\u{1b}[{body_sgr}m\u{1b}[{bg}m{body}\u{1b}[0m\u{1b}[{cap}m\u{1b}[{bar}m\u{e0bc}\u{1b}[0m"
     )
 }
 
-fn paint_plus(body: &str, hovered: bool, chrome: &Chrome) -> String {
-    let (text_ink, fill) = ribbon_inks(false, hovered, chrome);
+fn paint_plus(body: &str, hovered: bool, dimmed: bool, chrome: &Chrome) -> String {
+    let (text_ink, fill) = ribbon_inks(false, hovered, dimmed, chrome);
     let cap = fill.fg();
     let bar = chrome.bar.bg();
     let fg = text_ink.fg();
     let bg = fill.bg();
+    let body_sgr = if dimmed {
+        format!("3;{fg}")
+    } else {
+        format!("1;{fg}")
+    };
     format!(
-        "\u{1b}[0m\u{1b}[{cap}m\u{1b}[{bar}m\u{e0ba}\u{1b}[0m\u{1b}[1;{fg}m\u{1b}[{bg}m{body}\u{1b}[0m\u{1b}[{cap}m\u{1b}[{bar}m\u{e0bc}\u{1b}[0m"
+        "\u{1b}[0m\u{1b}[{cap}m\u{1b}[{bar}m\u{e0ba}\u{1b}[0m\u{1b}[{body_sgr}m\u{1b}[{bg}m{body}\u{1b}[0m\u{1b}[{cap}m\u{1b}[{bar}m\u{e0bc}\u{1b}[0m"
     )
 }
 
-fn paint_flat(text: &str, selected: bool, hovered: bool, chrome: &Chrome) -> String {
-    let (text_ink, fill) = ribbon_inks(selected, hovered, chrome);
+fn paint_flat(text: &str, selected: bool, hovered: bool, dimmed: bool, chrome: &Chrome) -> String {
+    let (text_ink, fill) = ribbon_inks(selected, hovered, dimmed, chrome);
+    let weight = if dimmed { "3;" } else { "" };
     format!(
-        "\u{1b}[0m\u{1b}[{}m\u{1b}[{}m{text}\u{1b}[0m",
+        "\u{1b}[0m\u{1b}[{weight}{}m\u{1b}[{}m{text}\u{1b}[0m",
         text_ink.fg(),
         fill.bg()
     )
+}
+
+fn repaint_dimmed(line: &mut [Piece], chrome: &Chrome) {
+    for piece in line.iter_mut() {
+        if piece.width == 0 {
+            continue;
+        }
+        piece.ansi = if piece.action == Some(TabAction::NewTab) {
+            paint_plus(&piece.body, false, true, chrome)
+        } else if piece.flat {
+            paint_flat(&piece.body, false, false, true, chrome)
+        } else {
+            paint_ribbon(&piece.body, false, false, true, chrome)
+        };
+        piece.selected = false;
+    }
 }
 
 fn apply_hover(line: &mut [Piece], hover_col: Option<usize>, chrome: &Chrome) {
@@ -465,9 +497,9 @@ fn apply_hover(line: &mut [Piece], hover_col: Option<usize>, chrome: &Chrome) {
                 Some(TabAction::NewTab) => *piece = plus_button(chrome, true),
                 Some(_) if !piece.selected => {
                     piece.ansi = if piece.flat {
-                        paint_flat(&piece.body, false, true, chrome)
+                        paint_flat(&piece.body, false, true, false, chrome)
                     } else {
-                        paint_ribbon(&piece.body, false, true, chrome)
+                        paint_ribbon(&piece.body, false, true, false, chrome)
                     };
                 }
                 _ => {}
@@ -499,11 +531,13 @@ pub(crate) fn render_tabs_themed(
     hide_session_name: bool,
     chrome: &Chrome,
     hover_col: Option<usize>,
+    dimmed: bool,
 ) -> (String, Vec<TabHit>) {
     if cols == 0 {
         return (String::new(), Vec::new());
     }
-    let (prefix, prefix_w) = session_prefix(session_name, hide_session_name, cols, chrome);
+    let hover_col = if dimmed { None } else { hover_col };
+    let (prefix, prefix_w) = session_prefix(session_name, hide_session_name, cols, chrome, dimmed);
     let tab_cols = cols - prefix_w;
     let tab_hover = hover_col.and_then(|col| {
         if tab_cols > 0 && col >= prefix_w && col < prefix_w + tab_cols {
@@ -515,7 +549,7 @@ pub(crate) fn render_tabs_themed(
     let (body, mut hits) = if tabs.is_empty() || tab_cols == 0 {
         (String::new(), Vec::new())
     } else {
-        render_tab_body(tabs, tab_cols, chrome, tab_hover)
+        render_tab_body(tabs, tab_cols, chrome, tab_hover, dimmed)
     };
     let body_w = painted_width(&body);
     for hit in &mut hits {
@@ -533,7 +567,14 @@ pub(crate) fn render_tabs_themed(
 }
 
 pub fn prefix_columns(session_name: Option<&str>, hide_session_name: bool, cols: usize) -> usize {
-    session_prefix(session_name, hide_session_name, cols, &Chrome::default()).1
+    session_prefix(
+        session_name,
+        hide_session_name,
+        cols,
+        &Chrome::default(),
+        false,
+    )
+    .1
 }
 
 fn session_prefix(
@@ -541,13 +582,14 @@ fn session_prefix(
     hide_session_name: bool,
     cols: usize,
     chrome: &Chrome,
+    dimmed: bool,
 ) -> (String, usize) {
     let mut ansi = String::new();
     let mut used = 0;
     let placard = " Zellij ";
     let placard_w = col_width(placard);
     if cols >= placard_w {
-        ansi.push_str(&on_bar_bold(placard, chrome));
+        ansi.push_str(&on_bar_prefix(placard, chrome, dimmed));
         used += placard_w;
     }
     if !hide_session_name {
@@ -555,7 +597,7 @@ fn session_prefix(
             let part = format!("({name}) ");
             let width = col_width(&part);
             if used + width <= cols {
-                ansi.push_str(&on_bar_bold(&part, chrome));
+                ansi.push_str(&on_bar_prefix(&part, chrome, dimmed));
                 used += width;
             }
         }
@@ -563,10 +605,14 @@ fn session_prefix(
     (ansi, used)
 }
 
-fn on_bar_bold(text: &str, chrome: &Chrome) -> String {
+fn on_bar_prefix(text: &str, chrome: &Chrome, dimmed: bool) -> String {
     let fg = chrome.title.fg();
     let bg = chrome.bar.bg();
-    format!("\u{1b}[0m\u{1b}[1;{fg}m\u{1b}[{bg}m{text}")
+    if dimmed {
+        format!("\u{1b}[0m\u{1b}[2;{fg}m\u{1b}[{bg}m{text}")
+    } else {
+        format!("\u{1b}[0m\u{1b}[1;{fg}m\u{1b}[{bg}m{text}")
+    }
 }
 
 fn render_tab_body(
@@ -574,6 +620,7 @@ fn render_tab_body(
     cols: usize,
     chrome: &Chrome,
     hover_col: Option<usize>,
+    dimmed: bool,
 ) -> (String, Vec<TabHit>) {
     let (before, after, middle) = prepare(tabs, cols, chrome);
     let mut line = try_fill(&before, &after, &middle, cols, Collapse::Long, chrome)
@@ -584,7 +631,11 @@ fn render_tab_body(
     if used + PLUS_WIDTH <= cols {
         line.push(plus_button(chrome, false));
     }
-    apply_hover(&mut line, hover_col, chrome);
+    if dimmed {
+        repaint_dimmed(&mut line, chrome);
+    } else {
+        apply_hover(&mut line, hover_col, chrome);
+    }
     clip_line(&mut line, cols);
     let hits = hits_of(&line);
     let ansi = line.into_iter().map(|p| p.ansi).collect();
@@ -635,6 +686,7 @@ mod tests {
                         false,
                         &Chrome::default(),
                         None,
+                        false,
                     );
                     let text = visible_line(&line);
                     assert!(
@@ -659,6 +711,7 @@ mod tests {
             false,
             &Chrome::default(),
             None,
+            false,
         );
         let text = visible_line(&line);
         assert!(text.starts_with(" Zellij (demo) "));
@@ -688,6 +741,7 @@ mod tests {
             false,
             &Chrome::default(),
             None,
+            false,
         );
         let text = visible_line(&line);
         assert_eq!(col_width(&text), 80);
@@ -701,8 +755,15 @@ mod tests {
     #[test]
     fn plus_hover_uses_the_hover_ink() {
         let tabs = tabs(3, 1);
-        let (plain, hits) =
-            render_tabs_themed(&tabs, 80, Some("demo"), false, &Chrome::default(), None);
+        let (plain, hits) = render_tabs_themed(
+            &tabs,
+            80,
+            Some("demo"),
+            false,
+            &Chrome::default(),
+            None,
+            false,
+        );
         let plus = hits
             .iter()
             .find(|hit| hit.action == TabAction::NewTab)
@@ -714,6 +775,7 @@ mod tests {
             false,
             &Chrome::default(),
             Some(plus.start),
+            false,
         );
         assert_ne!(line, plain);
         assert!(line.contains("48;5;255"));
@@ -729,20 +791,28 @@ mod tests {
             ..Chrome::default()
         };
         let tabs = tabs(3, 1);
-        let (_, hits) = render_tabs_themed(&tabs, 80, None, false, &chrome, None);
+        let (_, hits) = render_tabs_themed(&tabs, 80, None, false, &chrome, None, false);
         let plus = hits
             .iter()
             .find(|hit| hit.action == TabAction::NewTab)
             .expect("plus");
-        let (line, _) = render_tabs_themed(&tabs, 80, None, false, &chrome, Some(plus.start));
+        let (line, _) =
+            render_tabs_themed(&tabs, 80, None, false, &chrome, Some(plus.start), false);
         assert!(line.contains("38;5;41"));
     }
 
     #[test]
     fn inactive_tab_hover_uses_the_hover_ink() {
         let tabs = tabs(3, 1);
-        let (plain, hits) =
-            render_tabs_themed(&tabs, 80, Some("demo"), false, &Chrome::default(), None);
+        let (plain, hits) = render_tabs_themed(
+            &tabs,
+            80,
+            Some("demo"),
+            false,
+            &Chrome::default(),
+            None,
+            false,
+        );
         let tab = hits
             .iter()
             .find(|hit| hit.action == TabAction::Switch(1))
@@ -754,6 +824,7 @@ mod tests {
             false,
             &Chrome::default(),
             Some(tab.start),
+            false,
         );
         assert_ne!(line, plain);
         assert!(line.contains("48;5;255"));
@@ -768,20 +839,27 @@ mod tests {
             ..Chrome::default()
         };
         let tabs = tabs(3, 1);
-        let (_, hits) = render_tabs_themed(&tabs, 80, None, false, &chrome, None);
+        let (_, hits) = render_tabs_themed(&tabs, 80, None, false, &chrome, None, false);
         let tab = hits
             .iter()
             .find(|hit| hit.action == TabAction::Switch(1))
             .expect("tab 1");
-        let (line, _) = render_tabs_themed(&tabs, 80, None, false, &chrome, Some(tab.start));
+        let (line, _) = render_tabs_themed(&tabs, 80, None, false, &chrome, Some(tab.start), false);
         assert!(line.contains("38;5;41"));
     }
 
     #[test]
     fn active_tab_hover_keeps_the_selected_ink() {
         let tabs = tabs(3, 1);
-        let (plain, hits) =
-            render_tabs_themed(&tabs, 80, Some("demo"), false, &Chrome::default(), None);
+        let (plain, hits) = render_tabs_themed(
+            &tabs,
+            80,
+            Some("demo"),
+            false,
+            &Chrome::default(),
+            None,
+            false,
+        );
         let tab = hits
             .iter()
             .find(|hit| hit.action == TabAction::Switch(2))
@@ -793,13 +871,15 @@ mod tests {
             false,
             &Chrome::default(),
             Some(tab.start),
+            false,
         );
         assert_eq!(line, plain);
     }
 
     #[test]
     fn clipped_active_tab_keeps_the_selected_fill() {
-        let (line, _) = render_tabs_themed(&tabs(1, 0), 1, None, true, &Chrome::default(), None);
+        let (line, _) =
+            render_tabs_themed(&tabs(1, 0), 1, None, true, &Chrome::default(), None, false);
         assert!(line.contains("48;5;154"));
         assert!(!line.contains("48;5;238"));
     }
@@ -816,7 +896,7 @@ mod tests {
             selected_text: Ink::Bit(31),
             selected_fill: Ink::Bit(32),
         };
-        let (wide, _) = render_tabs_themed(&tabs(2, 0), 80, None, true, &chrome, None);
+        let (wide, _) = render_tabs_themed(&tabs(2, 0), 80, None, true, &chrome, None, false);
         assert!(wide.contains("38;5;31"));
         assert!(wide.contains("48;5;32"));
         assert!(wide.contains("38;5;21"));
@@ -824,7 +904,7 @@ mod tests {
         assert!(!wide.contains("48;5;154"));
         assert!(!wide.contains("48;5;238"));
 
-        let (clipped, _) = render_tabs_themed(&tabs(1, 0), 1, None, true, &chrome, None);
+        let (clipped, _) = render_tabs_themed(&tabs(1, 0), 1, None, true, &chrome, None, false);
         assert!(clipped.contains("38;5;31"));
         assert!(clipped.contains("48;5;32"));
         assert!(!clipped.contains("38;5;21"));
@@ -839,7 +919,7 @@ mod tests {
         let tabs = tabs(8, 3);
         for cols in 20..80 {
             let (line, hits) =
-                render_tabs_themed(&tabs, cols, None, false, &Chrome::default(), None);
+                render_tabs_themed(&tabs, cols, None, false, &Chrome::default(), None, false);
             let text = visible_line(&line);
             let Some(byte) = text.find('←') else {
                 continue;
@@ -868,7 +948,15 @@ mod tests {
 
     #[test]
     fn narrow_line_keeps_the_active_tab_and_counts_the_rest() {
-        let (line, _) = render_tabs_themed(&tabs(6, 2), 36, None, false, &Chrome::default(), None);
+        let (line, _) = render_tabs_themed(
+            &tabs(6, 2),
+            36,
+            None,
+            false,
+            &Chrome::default(),
+            None,
+            false,
+        );
         let text = visible_line(&line);
         assert!(text.contains("Tab #3") || text.contains('…'));
         assert!(text.contains('+') || text.contains('…') || text.contains('←'));
@@ -884,6 +972,7 @@ mod tests {
             false,
             &Chrome::default(),
             None,
+            false,
         );
         assert_eq!(col_width(&visible_line(&line)), 1);
     }
@@ -897,7 +986,7 @@ mod tests {
             fullscreen: true,
             sync: true,
         }];
-        let (line, _) = render_tabs_themed(&tabs, 80, None, false, &Chrome::default(), None);
+        let (line, _) = render_tabs_themed(&tabs, 80, None, false, &Chrome::default(), None, false);
         let text = visible_line(&line);
         assert!(text.contains("Main [full] [sync]"));
     }
@@ -913,7 +1002,7 @@ mod tests {
         }];
         for cols in 1..40 {
             let (line, hits) =
-                render_tabs_themed(&tabs, cols, None, false, &Chrome::default(), None);
+                render_tabs_themed(&tabs, cols, None, false, &Chrome::default(), None, false);
             let text = visible_line(&line);
             assert!(col_width(&text) <= cols, "{cols}: {text}");
             for hit in hits {

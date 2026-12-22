@@ -8,11 +8,16 @@ Zellij Tab Bar Next-Generation offers:
 
 * Ribbon tabs, a session placard, and a `+` button
 * Fully responsive across all terminal widths
-* Click a tab to switch to it. Click `+` to open a tab. Double-click a tab to rename it. Double-click empty space to open a tab
+* Click a tab to switch to it. Click `+` to open a tab. Double-click a tab to rename it. Double-click empty space to open a tab. Drag a tab to move it
+* A nested or ascended session dims the row, as the stock tab bar does
 
 ![Ribbon tabs on the default theme: session placard, three tabs, plus button](screenshot.svg)
 
 This is a [Zellij](https://zellij.dev/) plugin and supports Zellij 0.46 or newer.
+
+## Upstream
+
+This plugin compiles against `zellij-tile` 0.46.1. The stock tab bar it follows is Zellij 0.46.1, commit [`af1cb35679f933382fd846325babe1a080508c5c`](https://github.com/zellij-org/zellij/commit/af1cb35679f933382fd846325babe1a080508c5c), at [`default-plugins/bars`](https://github.com/zellij-org/zellij/tree/v0.46.1/default-plugins/bars/src/tab_bar). Current released Zellij is 0.46.1. Unreleased `main` is [`d4dbd0aa3d5de689b466cd35e05f78411162cee0`](https://github.com/zellij-org/zellij/commit/d4dbd0aa3d5de689b466cd35e05f78411162cee0).
 
 A [Nerd Font](https://www.nerdfonts.com/) is required for the slants `` (U+E0BA) and `` (U+E0BC).
 
@@ -239,7 +244,7 @@ The project administrator completes these maintenance tasks each month.
 
 ## Project scope
 
-This tab bar is intended to replace the built-in Zellij tab bar ([`default-plugins/tab-bar` at v0.45.1](https://github.com/zellij-org/zellij/tree/v0.45.1/default-plugins/tab-bar)). In this interest, we limit this project only to the following features which we consider to be the highest priority.
+This tab bar is intended to replace the built-in Zellij tab bar ([`default-plugins/bars` at v0.46.1](https://github.com/zellij-org/zellij/tree/v0.46.1/default-plugins/bars/src/tab_bar)). In this interest, we limit this project only to the following features which we consider to be the highest priority.
 
 * Ribbon tabs, with the active tab kept on screen
 * Responsive display that never exceeds the screen
@@ -262,7 +267,7 @@ Out of scope:
 1. Zellij offers another installation method that points your layout configuration to an HTTPS URL. We consider that feature wrong and deprecated.
 1. We speak of the official rustup installation recommendation as ugly. [Reported upstream](https://github.com/rust-lang/rust/issues/163468).
 1. Render snapshots follow [Zellij Plugin Snapshot](https://github.com/fulldecent/zellij-plugin-snapshot) 0.2.2. [tests/snapshot.sh](tests/snapshot.sh) compares every `shots/*.yaml` against `shots/{name}.ansi.txt`. [screenshot.svg](screenshot.svg) is the picture in this README. Other SVG files stay beside their YAML scripts.
-1. The fitting rule follows [Zellij’s `default-plugins/tab-bar`](https://github.com/zellij-org/zellij/tree/v0.45.1/default-plugins/tab-bar) at tag `v0.45.1` (MIT): keep the active tab, add neighbors toward the shorter side, and collapse the rest to `← +N` / `+N →`. Column width uses [`unicode-width`](https://docs.rs/unicode-width), as that tab bar does.
+1. The fitting rule follows [Zellij’s `default-plugins/bars` tab bar](https://github.com/zellij-org/zellij/tree/v0.46.1/default-plugins/bars/src/tab_bar) at tag `v0.46.1` (MIT): keep the active tab, add neighbors toward the shorter side, and collapse the rest to `← +N` / `+N →`. Column width uses [`unicode-width`](https://docs.rs/unicode-width), as that tab bar does.
 1. Zellij 0.45.1 expands `~` in a `file:` plugin location. [Confirmed while shipping zellij-status-bar-ng](https://github.com/fulldecent/zellij-status-bar-ng).
 1. Release Please's [`rust` release type](https://github.com/googleapis/release-please/blob/main/docs/customizing.md) bumps [Cargo.toml](Cargo.toml) and [Cargo.lock](Cargo.lock). [`include-component-in-tag: false`](https://github.com/googleapis/release-please/blob/main/docs/manifest-releaser.md) keeps the GitHub tag `vMAJOR.MINOR.PATCH`.
 1. The Rust ignore rules in [.gitignore](.gitignore) come from [GitHub's Rust gitignore](https://github.com/github/gitignore/blob/main/Rust.gitignore).
