@@ -30,11 +30,16 @@ fn painted(cols: usize, state: &TabState<'_>) -> (String, Vec<TabHit>) {
 }
 
 fn dim_if_nested(line: String, dimmed: bool) -> String {
-    if dimmed {
-        format!("\u{1b}[3m{line}\u{1b}[23m")
-    } else {
-        line
+    if !dimmed {
+        return line;
     }
+    // The painters reset SGR before every chunk, so italic has to follow each reset.
+    let mut out = line.replace("\u{1b}[0m", "\u{1b}[0m\u{1b}[3m");
+    if !out.starts_with("\u{1b}[3m") {
+        out.insert_str(0, "\u{1b}[3m");
+    }
+    out.push_str("\u{1b}[23m");
+    out
 }
 
 pub fn render_tab_line(cols: usize, state: &TabState<'_>) -> String {
