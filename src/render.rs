@@ -14,6 +14,8 @@ pub struct TabState<'a> {
     /// Cell column under the pointer. Resolved while painting, so the first
     /// frame after a hover already uses the hover color.
     pub hover_col: Option<usize>,
+    /// Nested or ascended session. The stock bars dim that row.
+    pub dimmed: bool,
 }
 
 fn painted(cols: usize, state: &TabState<'_>) -> (String, Vec<TabHit>) {
@@ -27,8 +29,16 @@ fn painted(cols: usize, state: &TabState<'_>) -> (String, Vec<TabHit>) {
     )
 }
 
+fn dim_if_nested(line: String, dimmed: bool) -> String {
+    if dimmed {
+        format!("\u{1b}[3m{line}\u{1b}[23m")
+    } else {
+        line
+    }
+}
+
 pub fn render_tab_line(cols: usize, state: &TabState<'_>) -> String {
-    painted(cols, state).0
+    dim_if_nested(painted(cols, state).0, state.dimmed)
 }
 
 pub fn render_tab_hits(cols: usize, state: &TabState<'_>) -> Vec<TabHit> {

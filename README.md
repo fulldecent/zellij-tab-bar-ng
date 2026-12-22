@@ -8,11 +8,16 @@ Zellij Tab Bar Next-Generation offers:
 
 * Ribbon tabs, a session placard, and a `+` button
 * Fully responsive across all terminal widths
-* Click a tab to switch to it. Click `+` to open a tab. Double-click a tab to rename it. Double-click empty space to open a tab
+* Click a tab to switch to it. Click `+` to open a tab. Double-click a tab to rename it. Double-click empty space to open a tab. Drag a tab to move it
+* A nested or ascended session dims the row, as the stock tab bar does
 
 ![Ribbon tabs on the default theme: session placard, three tabs, plus button](screenshot.svg)
 
 This is a [Zellij](https://zellij.dev/) plugin and supports Zellij 0.46 or newer.
+
+## Upstream
+
+This plugin compiles against `zellij-tile` 0.46.1. The stock tab bar it follows is Zellij 0.46.1, commit [`af1cb35679f933382fd846325babe1a080508c5c`](https://github.com/zellij-org/zellij/commit/af1cb35679f933382fd846325babe1a080508c5c), at [`default-plugins/bars`](https://github.com/zellij-org/zellij/tree/v0.46.1/default-plugins/bars/src/tab_bar). Current released Zellij is 0.46.1. Unreleased `main` is [`d4dbd0aa3d5de689b466cd35e05f78411162cee0`](https://github.com/zellij-org/zellij/commit/d4dbd0aa3d5de689b466cd35e05f78411162cee0).
 
 A [Nerd Font](https://www.nerdfonts.com/) is required for the slants `` (U+E0BA) and `` (U+E0BC).
 

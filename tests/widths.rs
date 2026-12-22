@@ -25,6 +25,7 @@ fn ribbon_tab_bar_renders_every_width_1_to_100() {
                 hide_session_name: false,
                 chrome: Chrome::default(),
                 hover_col: None,
+                dimmed: false,
             };
             for cols in 1..=100 {
                 let line = render_tab_line(cols, &state);
@@ -51,6 +52,7 @@ fn hover_on_the_plus_uses_the_hover_ink() {
         hide_session_name: false,
         chrome: Chrome::default(),
         hover_col: None,
+        dimmed: false,
     };
     let plain = render_tab_line(80, &base);
     let plus = render_tab_hits(80, &base)
@@ -76,6 +78,7 @@ fn empty_tab_list_fills_the_row() {
         hide_session_name: true,
         chrome: Chrome::default(),
         hover_col: None,
+        dimmed: false,
     };
     for cols in 1..=40 {
         assert_eq!(visible_width(&render_tab_line(cols, &state)), cols);
