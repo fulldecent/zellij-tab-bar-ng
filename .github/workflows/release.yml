@@ -191,7 +191,7 @@ jobs:
             echo "Could not read commits since ${tag:-the start of main}."
             exit 1
           fi
-          skipped=$(printf '%s\n' "$subjects" | grep -E '^(feat|fix|perf)(\([^)]+\))?!?:' || true)
+          skipped=$(printf '%s\n' "$subjects" | grep -Ei '^(feat|fix|perf)(\([^)]+\))?!?:' || true)
           if [ -n "$skipped" ]; then
             echo "Unreleased user-facing commits are on main, and release-please opened no release pull request."
             echo "$skipped"
