@@ -52,6 +52,65 @@ jobs:
           include-component-in-tag: false
           skip-github-release: true
 
+      - name: Check out the release history
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Fail when unreleased commits were skipped
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # release-please walks GitHub history by committer date and stops at
+          # the last release commit. A branch committed before that release and
+          # merged after it keeps the older dates, so those commits sort behind
+          # the stop point and the release pull request is never opened.
+          merged_release=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" --jq '
+            [.[] | select(.merged_at != null and any(.labels[]; .name == "autorelease: pending" or .name == "autorelease: tagged"))]
+            | length')
+          if [ "$merged_release" != "0" ]; then
+            echo "This commit merged a release pull request."
+            exit 0
+          fi
+          open_release=$(gh pr list --repo "$GITHUB_REPOSITORY" --base main --state open --label "autorelease: pending" --limit 100 --json number --jq 'length')
+          if [ "$open_release" != "0" ]; then
+            echo "A release pull request is open."
+            exit 0
+          fi
+          pending_release=$(gh pr list --repo "$GITHUB_REPOSITORY" --base main --state merged --label "autorelease: pending" --limit 100 --json number --jq 'length')
+          if [ "$pending_release" != "0" ]; then
+            echo "A merged release pull request is still pending publication."
+            exit 0
+          fi
+          release_err=$(mktemp)
+          if ! tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName 2>"$release_err"); then
+            if grep -qiE 'release not found|HTTP 404' "$release_err"; then
+              echo "No published release yet."
+              exit 0
+            fi
+            echo "Could not look up the latest release."
+            cat "$release_err"
+            exit 1
+          fi
+          if [ -z "$tag" ]; then
+            echo "Latest release lookup returned no tag."
+            exit 1
+          fi
+          if ! subjects=$(git log --format=%s "$tag"..HEAD); then
+            echo "Could not read commits since $tag."
+            exit 1
+          fi
+          skipped=$(printf '%s\n' "$subjects" | grep -E '^(feat|fix|perf)(\([^)]+\))?!?:' || true)
+          if [ -n "$skipped" ]; then
+            echo "Unreleased user-facing commits are on main, and release-please opened no release pull request."
+            echo "$skipped"
+            git log --oneline "$tag"..HEAD
+            exit 1
+          fi
+          echo "No unreleased user-facing commits since $tag."
+
       - name: Find a merged release pull request
         id: merged
         if: github.event_name == 'push'
