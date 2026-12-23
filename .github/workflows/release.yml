@@ -80,6 +80,17 @@ jobs:
             echo "A release pull request is open."
             exit 0
           fi
+          release_err=$(mktemp)
+          tag=""
+          if ! tag=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName // empty' 2>"$release_err"); then
+            echo "Could not look up the latest published release."
+            cat "$release_err"
+            exit 1
+          fi
+          published_version=""
+          if [ -n "$tag" ]; then
+            published_version=${tag#v}
+          fi
           pending_titles=$(gh pr list --repo "$GITHUB_REPOSITORY" --base main --state merged --label "autorelease: pending" --limit 100 --json title --jq '.[].title')
           unpublished_pending=0
           while IFS= read -r title; do
@@ -88,6 +99,13 @@ jobs:
             if [ -z "$version" ]; then
               echo "Could not read the version from pending release pull request: $title"
               exit 1
+            fi
+            if [ -n "$published_version" ]; then
+              newest=$(printf '%s\n%s\n' "$published_version" "$version" | sort -V | tail -n 1)
+              if [ "$newest" = "$published_version" ] && [ "$version" != "$published_version" ]; then
+                echo "Pending release pull request v$version is already superseded by $tag."
+                continue
+              fi
             fi
             pending_err=$(mktemp)
             if ! gh release view "v$version" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft >/dev/null 2>"$pending_err"; then
@@ -109,13 +127,6 @@ jobs:
             echo "A merged release pull request is still pending publication."
             exit 0
           fi
-          release_err=$(mktemp)
-          tag=""
-          if ! tag=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName // empty' 2>"$release_err"); then
-            echo "Could not look up the latest published release."
-            cat "$release_err"
-            exit 1
-          fi
           if [ -n "$tag" ]; then
             range="$tag"..HEAD
           elif git rev-parse -q --verify refs/tags/v0.0.0 >/dev/null; then
@@ -126,11 +137,11 @@ jobs:
             echo "No published release or bootstrap tag yet."
             range=HEAD
           fi
-          if ! messages=$(git log --format=%B "$range"); then
+          if ! subjects=$(git log --format=%s "$range"); then
             echo "Could not read commits since ${tag:-the start of main}."
             exit 1
           fi
-          skipped=$(printf '%s\n' "$messages" | grep -E '^(feat|fix|perf)(\([^)]+\))?!?:' || true)
+          skipped=$(printf '%s\n' "$subjects" | grep -Ei '^(feat|fix|perf)(\([^)]+\))?!?:' || true)
           if [ -n "$skipped" ]; then
             echo "Unreleased user-facing commits are on main, and release-please opened no release pull request."
             echo "$skipped"
