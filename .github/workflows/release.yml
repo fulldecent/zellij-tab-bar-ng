@@ -87,7 +87,7 @@ jobs:
             echo "A release pull request is open."
             exit 0
           fi
-          ensure_local_ancestor() {
+          ensure_local_tag() {
             candidate=$1
             if ! git rev-parse -q --verify "refs/tags/$candidate" >/dev/null; then
               if ! git fetch --no-tags origin "refs/tags/${candidate}:refs/tags/${candidate}"; then
@@ -95,7 +95,6 @@ jobs:
                 exit 1
               fi
             fi
-            git merge-base --is-ancestor "$candidate" HEAD
           }
           published_baseline() {
             tag=""
@@ -106,9 +105,15 @@ jobs:
               cat "$release_err"
               exit 1
             fi
+            published_tags=$(printf '%s\n' "$published_tags" | sed '/^$/d' | sort -V -r)
             while IFS= read -r candidate; do
               [ -z "$candidate" ] && continue
-              if ensure_local_ancestor "$candidate"; then
+              ensure_local_tag "$candidate"
+              if git merge-base --is-ancestor HEAD "$candidate"; then
+                echo "This commit is already in published release $candidate."
+                exit 0
+              fi
+              if git merge-base --is-ancestor "$candidate" HEAD; then
                 tag=$candidate
                 published_version=${tag#v}
                 return 0
