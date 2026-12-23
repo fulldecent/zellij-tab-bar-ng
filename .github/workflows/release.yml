@@ -75,22 +75,47 @@ jobs:
             echo "This commit merged a release pull request."
             exit 0
           fi
-          open_release=$(gh pr list --repo "$GITHUB_REPOSITORY" --base main --state open --label "autorelease: pending" --limit 100 --json number --jq 'length')
+          open_release=0
+          for _attempt in 1 2 3 4 5 6; do
+            open_release=$(gh pr list --repo "$GITHUB_REPOSITORY" --base main --state open --label "autorelease: pending" --limit 100 --json number --jq 'length')
+            if [ "$open_release" != "0" ]; then
+              break
+            fi
+            sleep 2
+          done
           if [ "$open_release" != "0" ]; then
             echo "A release pull request is open."
             exit 0
           fi
-          release_err=$(mktemp)
-          tag=""
-          if ! tag=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName // empty' 2>"$release_err"); then
-            echo "Could not look up the latest published release."
-            cat "$release_err"
-            exit 1
-          fi
-          published_version=""
-          if [ -n "$tag" ]; then
-            published_version=${tag#v}
-          fi
+          ensure_local_ancestor() {
+            candidate=$1
+            if ! git rev-parse -q --verify "refs/tags/$candidate" >/dev/null; then
+              if ! git fetch --no-tags origin "refs/tags/${candidate}:refs/tags/${candidate}"; then
+                echo "Could not fetch tag $candidate."
+                exit 1
+              fi
+            fi
+            git merge-base --is-ancestor "$candidate" HEAD
+          }
+          published_baseline() {
+            tag=""
+            published_version=""
+            release_err=$(mktemp)
+            if ! published_tags=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 100 --json tagName --jq '.[].tagName' 2>"$release_err"); then
+              echo "Could not look up the latest published release."
+              cat "$release_err"
+              exit 1
+            fi
+            while IFS= read -r candidate; do
+              [ -z "$candidate" ] && continue
+              if ensure_local_ancestor "$candidate"; then
+                tag=$candidate
+                published_version=${tag#v}
+                return 0
+              fi
+            done <<< "$published_tags"
+          }
+          published_baseline
           pending_titles=$(gh pr list --repo "$GITHUB_REPOSITORY" --base main --state merged --label "autorelease: pending" --limit 100 --json title --jq '.[].title')
           unpublished_pending=0
           while IFS= read -r title; do
@@ -127,12 +152,16 @@ jobs:
             echo "A merged release pull request is still pending publication."
             exit 0
           fi
+          published_baseline
           if [ -n "$tag" ]; then
             range="$tag"..HEAD
           else
             tag=""
             while IFS= read -r candidate; do
               [ -z "$candidate" ] && continue
+              if ! git merge-base --is-ancestor "$candidate" HEAD; then
+                continue
+              fi
               boot_err=$(mktemp)
               if gh release view "$candidate" --repo "$GITHUB_REPOSITORY" --json tagName >/dev/null 2>"$boot_err"; then
                 continue
@@ -157,7 +186,7 @@ jobs:
             echo "Could not read commits since ${tag:-the start of main}."
             exit 1
           fi
-          skipped=$(printf '%s\n' "$subjects" | grep -Ei '^(feat|fix|perf)(\([^)]+\))?!?:' || true)
+          skipped=$(printf '%s\n' "$subjects" | grep -E '^(feat|fix|perf)(\([^)]+\))?!?:' || true)
           if [ -n "$skipped" ]; then
             echo "Unreleased user-facing commits are on main, and release-please opened no release pull request."
             echo "$skipped"
