@@ -60,6 +60,7 @@ jobs:
           persist-credentials: false
 
       - name: Fail when unreleased commits were skipped
+        if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -79,37 +80,66 @@ jobs:
             echo "A release pull request is open."
             exit 0
           fi
-          pending_release=$(gh pr list --repo "$GITHUB_REPOSITORY" --base main --state merged --label "autorelease: pending" --limit 100 --json number --jq 'length')
-          if [ "$pending_release" != "0" ]; then
+          pending_titles=$(gh pr list --repo "$GITHUB_REPOSITORY" --base main --state merged --label "autorelease: pending" --limit 100 --json title --jq '.[].title')
+          unpublished_pending=0
+          while IFS= read -r title; do
+            [ -z "$title" ] && continue
+            version=$(printf '%s\n' "$title" | grep -oE '[0-9]+[.][0-9]+[.][0-9]+' | tail -n 1)
+            if [ -z "$version" ]; then
+              echo "Could not read the version from pending release pull request: $title"
+              exit 1
+            fi
+            pending_err=$(mktemp)
+            if ! gh release view "v$version" --repo "$GITHUB_REPOSITORY" --json tagName >/dev/null 2>"$pending_err"; then
+              if grep -qiE 'release not found|HTTP 404' "$pending_err"; then
+                unpublished_pending=1
+              else
+                echo "Could not look up release v$version for a pending release pull request."
+                cat "$pending_err"
+                exit 1
+              fi
+            fi
+          done <<< "$pending_titles"
+          if [ "$unpublished_pending" != "0" ]; then
             echo "A merged release pull request is still pending publication."
             exit 0
           fi
           release_err=$(mktemp)
+          tag=""
           if ! tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName 2>"$release_err"); then
             if grep -qiE 'release not found|HTTP 404' "$release_err"; then
-              echo "No published release yet."
-              exit 0
+              tag=$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1)
+              if [ -z "$tag" ]; then
+                echo "No published release or version tag yet."
+                range=HEAD
+              else
+                echo "No published release yet. Using version tag $tag."
+                range="$tag"..HEAD
+              fi
+            else
+              echo "Could not look up the latest release."
+              cat "$release_err"
+              exit 1
             fi
-            echo "Could not look up the latest release."
-            cat "$release_err"
+          else
+            if [ -z "$tag" ]; then
+              echo "Latest release lookup returned no tag."
+              exit 1
+            fi
+            range="$tag"..HEAD
+          fi
+          if ! messages=$(git log --format=%B "$range"); then
+            echo "Could not read commits since ${tag:-the start of main}."
             exit 1
           fi
-          if [ -z "$tag" ]; then
-            echo "Latest release lookup returned no tag."
-            exit 1
-          fi
-          if ! subjects=$(git log --format=%s "$tag"..HEAD); then
-            echo "Could not read commits since $tag."
-            exit 1
-          fi
-          skipped=$(printf '%s\n' "$subjects" | grep -E '^(feat|fix|perf)(\([^)]+\))?!?:' || true)
+          skipped=$(printf '%s\n' "$messages" | grep -E '^(feat|fix|perf)(\([^)]+\))?!?:' || true)
           if [ -n "$skipped" ]; then
             echo "Unreleased user-facing commits are on main, and release-please opened no release pull request."
             echo "$skipped"
-            git log --oneline "$tag"..HEAD
+            git log --oneline "$range"
             exit 1
           fi
-          echo "No unreleased user-facing commits since $tag."
+          echo "No unreleased user-facing commits since ${tag:-the start of main}."
 
       - name: Find a merged release pull request
         id: merged
