@@ -111,33 +111,20 @@ jobs:
           fi
           release_err=$(mktemp)
           tag=""
-          if ! tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName,isDraft --jq 'select(.isDraft != true) | .tagName' 2>"$release_err"); then
-            if grep -qiE 'release not found|HTTP 404' "$release_err"; then
-              tag=$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1)
-              if [ -z "$tag" ]; then
-                echo "No published release or version tag yet."
-                range=HEAD
-              else
-                echo "No published release yet. Using version tag $tag."
-                range="$tag"..HEAD
-              fi
-            else
-              echo "Could not look up the latest release."
-              cat "$release_err"
-              exit 1
-            fi
+          if ! tag=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName // empty' 2>"$release_err"); then
+            echo "Could not look up the latest published release."
+            cat "$release_err"
+            exit 1
+          fi
+          if [ -n "$tag" ]; then
+            range="$tag"..HEAD
+          elif git rev-parse -q --verify refs/tags/v0.0.0 >/dev/null; then
+            echo "No published release yet. Using bootstrap tag v0.0.0."
+            tag=v0.0.0
+            range="$tag"..HEAD
           else
-            if [ -z "$tag" ]; then
-              echo "Latest GitHub release is still a draft."
-              tag=$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1)
-              if [ -z "$tag" ]; then
-                range=HEAD
-              else
-                range="$tag"..HEAD
-              fi
-            else
-              range="$tag"..HEAD
-            fi
+            echo "No published release or bootstrap tag yet."
+            range=HEAD
           fi
           if ! messages=$(git log --format=%B "$range"); then
             echo "Could not read commits since ${tag:-the start of main}."
