@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.1.1](https://github.com/fulldecent/zellij-tab-bar-ng/compare/v1.1.0...v1.1.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* classify skipped commits by subject and ignore superseded pending releases ([8da90ce](https://github.com/fulldecent/zellij-tab-bar-ng/commit/8da90ceadd89446d42d21c6037d865d2cd4fcf92))
+* match mixed-case feat, fix, and perf subjects ([7d9ff5e](https://github.com/fulldecent/zellij-tab-bar-ng/commit/7d9ff5e6ca2e8e1505e4ad0448fbedd680319c79))
+* refresh the skipped-release baseline and keep tags on main ([fe6baa4](https://github.com/fulldecent/zellij-tab-bar-ng/commit/fe6baa4e49e8c8f8e3eef60406661571fbd08a92))
+* skip the release scan when HEAD is already published ([8a4724e](https://github.com/fulldecent/zellij-tab-bar-ng/commit/8a4724e465abc994247b8cb5378707a7a0242667))
+* treat a draft release as still unpublished ([b72ae37](https://github.com/fulldecent/zellij-tab-bar-ng/commit/b72ae37a3b5d598cd0750454e6a80029b48d1a91))
+* use a published release or the bootstrap tag as the scan baseline ([1612ea2](https://github.com/fulldecent/zellij-tab-bar-ng/commit/1612ea2e12cc7b29a9634faa2a551ebdf4cdc907))
+* use an unreleased version tag as the bootstrap scan baseline ([7deafaa](https://github.com/fulldecent/zellij-tab-bar-ng/commit/7deafaa8841fc1dfd9b547d6f0867fbe2c14d192))
+
 ## [1.1.0](https://github.com/fulldecent/zellij-tab-bar-ng/compare/v1.0.0...v1.1.0) (2026-12-22)
 
 
