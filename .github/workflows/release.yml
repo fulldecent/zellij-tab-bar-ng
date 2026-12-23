@@ -129,13 +129,29 @@ jobs:
           fi
           if [ -n "$tag" ]; then
             range="$tag"..HEAD
-          elif git rev-parse -q --verify refs/tags/v0.0.0 >/dev/null; then
-            echo "No published release yet. Using bootstrap tag v0.0.0."
-            tag=v0.0.0
-            range="$tag"..HEAD
           else
-            echo "No published release or bootstrap tag yet."
-            range=HEAD
+            tag=""
+            while IFS= read -r candidate; do
+              [ -z "$candidate" ] && continue
+              boot_err=$(mktemp)
+              if gh release view "$candidate" --repo "$GITHUB_REPOSITORY" --json tagName >/dev/null 2>"$boot_err"; then
+                continue
+              fi
+              if grep -qiE 'release not found|HTTP 404' "$boot_err"; then
+                tag=$candidate
+                break
+              fi
+              echo "Could not look up release $candidate for the bootstrap tag."
+              cat "$boot_err"
+              exit 1
+            done <<< "$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname)"
+            if [ -n "$tag" ]; then
+              echo "No published release yet. Using bootstrap tag $tag."
+              range="$tag"..HEAD
+            else
+              echo "No published release or bootstrap tag yet."
+              range=HEAD
+            fi
           fi
           if ! subjects=$(git log --format=%s "$range"); then
             echo "Could not read commits since ${tag:-the start of main}."
